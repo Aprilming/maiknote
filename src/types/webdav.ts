@@ -15,9 +15,13 @@ export interface WebdavWorkspaceConfig {
 
 export interface WebdavConfig {
   version: number
+  /** 云平台同步总开关：开启后自动同步全部空间与全部内容（类似 iCloud） */
+  enabled: boolean
   url: string
   username: string
   insecureTls: boolean
+  /** 其他设备新建的自定义空间在本机自动落地时的父目录 */
+  localSyncRoot: string
   workspaces: Record<string, WebdavWorkspaceConfig>
 }
 
@@ -34,6 +38,8 @@ export interface WebdavSyncReport {
   metaChanged: boolean
   errors: string[]
   downloadedFiles: string[]
+  /** 自动合并/冲突处理时写入隐藏版本历史的数量 */
+  conflicts: number
   finishedAt: number
 }
 
@@ -53,8 +59,25 @@ export type WebdavForceMode = 'push' | 'pull' | 'wipe'
 /** 钥匙串里存 WebDAV 密码的账号名 */
 export const WEBDAV_PASSWORD_ACCOUNT = 'webdavPassword'
 
+export const DEFAULT_LOCAL_SYNC_ROOT = ''
+
+/** 远端已发现、但本机尚未选定本地存放目录的自定义空间 */
+export interface PendingRemoteSpace {
+  id: string
+  name: string
+  remoteDir: string
+}
+
 export function emptyWebdavConfig(): WebdavConfig {
-  return { version: 1, url: '', username: '', insecureTls: false, workspaces: {} }
+  return {
+    version: 2,
+    enabled: false,
+    url: '',
+    username: '',
+    insecureTls: false,
+    localSyncRoot: DEFAULT_LOCAL_SYNC_ROOT,
+    workspaces: {},
+  }
 }
 
 /** 云端扫描到的一个空间 */

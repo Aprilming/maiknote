@@ -160,6 +160,7 @@ export interface AppSettings {
   alwaysOnTop: boolean
   edgeAutoHide: boolean // 边缘面板：鼠标移开是否自动收起
   edgeEnabled: boolean // 侧边栏总开关：关掉后贴边条与快捷键都不再弹出
+  edgeHoverShow: boolean // 侧边栏：鼠标移到屏幕边缘是否自动显示（关掉后不显示小白条，仅快捷键唤出）
   edgePosition: EdgePosition // 边缘面板贴哪一边
   edgeWidth: number // 边缘面板展开宽度（px）
   edgeTriggerSpan: number // 沿边可触发长度占比（%，10-100，沿边居中；也就是贴边小白条的长度）
@@ -223,6 +224,7 @@ export const useSettingStore = defineStore('setting', () => {
     alwaysOnTop: false,
     edgeAutoHide: true,
     edgeEnabled: true,
+    edgeHoverShow: true,
     edgePosition: 'right',
     edgeWidth: 320,
     edgeTriggerSpan: 33,
@@ -370,6 +372,8 @@ export const useSettingStore = defineStore('setting', () => {
           ipApiUrl: normalizeIpApiUrl(parsed.ipApiUrl ?? settings.value.ipApiUrl),
           edgeEnabled:
             typeof parsed.edgeEnabled === 'boolean' ? parsed.edgeEnabled : settings.value.edgeEnabled,
+          edgeHoverShow:
+            typeof parsed.edgeHoverShow === 'boolean' ? parsed.edgeHoverShow : settings.value.edgeHoverShow,
           edgeStripWidth:
             typeof parsed.edgeStripWidth === 'number' ? parsed.edgeStripWidth : settings.value.edgeStripWidth,
           edgeStripColor:
@@ -442,6 +446,7 @@ export const useSettingStore = defineStore('setting', () => {
       alwaysOnTop: false,
       edgeAutoHide: true,
       edgeEnabled: true,
+      edgeHoverShow: true,
       edgePosition: 'right',
       edgeWidth: 320,
       edgeTriggerSpan: 33,

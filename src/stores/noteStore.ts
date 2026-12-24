@@ -667,6 +667,28 @@ export const useNoteStore = defineStore('note', () => {
   }
 
   /**
+   * 将指定背景色同步到当前空间所有未设置背景色的活跃笔记（已有背景色的笔记保持不变）
+   * @returns 实际更新的笔记数量
+   */
+  async function applyBackgroundColorToUnsetNotes(color: string): Promise<number> {
+    const normalized = color.trim()
+    if (!normalized) return 0
+
+    let updatedCount = 0
+    for (const note of notes.value) {
+      if (note.trashedAt) continue
+      if (note.backgroundColor?.trim()) continue
+      note.backgroundColor = normalized
+      updatedCount++
+    }
+
+    if (updatedCount > 0) {
+      await persistMetadataNow()
+    }
+    return updatedCount
+  }
+
+  /**
    * 新建笔记后立刻落盘。
    * 写失败不往外抛：这条笔记已经在内存里、也在列表里了，而 createNote* 的调用方
    * （快捷键、侧边栏、目录过滤切空目录）都是 fire-and-forget，抛出去只会变成
@@ -1497,6 +1519,7 @@ export const useNoteStore = defineStore('note', () => {
     createNoteBeforeCurrent,
     createNoteWithContent,
     updateNote,
+    applyBackgroundColorToUnsetNotes,
     deleteNote,
     setDeletingNoteId,
     restoreNote,

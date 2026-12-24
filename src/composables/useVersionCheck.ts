@@ -1,9 +1,22 @@
 import { ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getVersion } from '@tauri-apps/api/app'
-import { check } from '@tauri-apps/plugin-updater'
 import { relaunch } from '@tauri-apps/plugin-process'
 import i18n from '../i18n'
 import packageJson from '../../package.json'
+
+interface UpdateInfo {
+  version: string
+  body?: string | null
+  usedMirror: boolean
+}
+
+interface UpdateProgressEvent {
+  event: 'Started' | 'Progress' | 'Finished'
+  contentLength?: number | null
+  chunkLength?: number | null
+}
 
 const currentVersion = ref(packageJson.version)
 let versionLoaded = false
@@ -29,14 +42,14 @@ type DownloadState = 'idle' | 'checking' | 'downloading' | 'installing' | 'done'
 const downloadState = ref<DownloadState>('idle')
 const downloadProgress = ref(0)
 
-// 检查更新
+// 检查更新（优先直连 GitHub，失败自动回退到加速域名 github.91kfc.vip，均失败则报错）
 async function checkForUpdates(): Promise<boolean> {
   downloadState.value = 'checking'
   checkError.value = null
   updateAvailable.value = false
 
   try {
-    const update = await check()
+    const update = await invoke<UpdateInfo | null>('updater_check')
     if (update) {
       latestVersion.value = update.version
       updateAvailable.value = true
@@ -53,34 +66,28 @@ async function checkForUpdates(): Promise<boolean> {
   }
 }
 
-// 下载并安装更新
+// 下载并安装更新（直连失败时同样自动回退到 github.91kfc.vip）
 async function downloadAndInstall(): Promise<void> {
   let contentLength = 0
   let downloaded = 0
 
   downloadState.value = 'downloading'
   downloadProgress.value = 0
+  checkError.value = null
 
+  let unlisten: UnlistenFn | null = null
   try {
-    const update = await check()
-    if (!update) {
-      checkError.value = i18n.global.t('version.noUpdate')
-      downloadState.value = 'error'
-      return
-    }
-
-    await update.downloadAndInstall((event) => {
-      switch (event.event) {
+    unlisten = await listen<UpdateProgressEvent>('updater://progress', ({ payload }) => {
+      switch (payload.event) {
         case 'Started':
-          contentLength = event.data.contentLength ?? 0
+          contentLength = payload.contentLength ?? 0
           downloaded = 0
+          downloadProgress.value = 0
           break
         case 'Progress':
-          downloaded += event.data.chunkLength
+          downloaded += payload.chunkLength ?? 0
           if (contentLength > 0) {
-            downloadProgress.value = Math.round(
-              (downloaded / contentLength) * 100
-            )
+            downloadProgress.value = Math.min(100, Math.round((downloaded / contentLength) * 100))
           }
           break
         case 'Finished':
@@ -89,12 +96,15 @@ async function downloadAndInstall(): Promise<void> {
       }
     })
 
+    await invoke('updater_download_and_install')
     downloadState.value = 'done'
     await relaunch()
   } catch (error) {
     console.error('Update download/install failed:', error)
     checkError.value = i18n.global.t('version.downloadError')
     downloadState.value = 'error'
+  } finally {
+    if (unlisten) unlisten()
   }
 }
 

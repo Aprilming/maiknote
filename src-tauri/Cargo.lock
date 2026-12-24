@@ -2411,6 +2411,7 @@ dependencies = [
  "tauri-plugin-shell",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tokio",
  "window-vibrancy 0.5.3",
 ]
 

@@ -1,31 +1,43 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { Workspace } from '@/stores/workspaceStore'
-import type { WebdavForceMode, WebdavProgress, WebdavSyncReport } from '@/types/webdav'
+import type { PendingRemoteSpace, WebdavForceMode, WebdavProgress, WebdavSyncReport } from '@/types/webdav'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useNoteStore, onNoteSaved } from '@/stores/noteStore'
+import { useAssistantsStore } from '@/stores/assistantsStore'
 import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
 
-/** 保存笔记后等这么久再推：连续敲字时别每一笔都发一次请求 */
-const AUTO_SYNC_DELAY = 30_000
+interface EngineStatus {
+  workspaceId: string
+  running: boolean
+  lastSyncAt: number
+  lastError: string
+  report?: WebdavSyncReport | null
+}
 
-/** 模块级单例状态：设置页、启动流程共用同一份，避免两处各开一个定时器 */
+/** 模块级单例状态：设置页、启动流程共用同一份，后端引擎常驻负责真正同步 */
 const running = ref(false)
 const syncingSpaceId = ref('')
 const summaries = ref<Record<string, string>>({})
-/** 每个空间当前的进度：后端每处理几个文件推一条，界面拿它显示百分比 */
 const progress = ref<Record<string, WebdavProgress>>({})
-/** 已经发出「停止」但后端还没收尾 */
 const stopping = ref(false)
-/** 同步自己写盘会触发保存事件，别让它再排下一轮同步（不然 30 秒一轮停不下来） */
 let suppressAuto = false
 let progressOff: UnlistenFn | null = null
+let statusOff: UnlistenFn | null = null
+let workspacesOff: UnlistenFn | null = null
+let pendingOff: UnlistenFn | null = null
 let progressStarting = false
 let started = false
-let timer: ReturnType<typeof setTimeout> | null = null
 let unsubscribe: (() => void) | null = null
+const watchStops: (() => void)[] = []
+let activeKey = '__init__'
+let activeWorkspaceId = ''
+let lastKickAt = 0
+const reconciledAt = new Map<string, number>()
+const runningIds = new Set<string>()
 
 /** 当前笔记的磁盘相对路径：同步时它只上传不下载，免得远端版本盖掉正在编辑的内容 */
 function currentNoteRelPath(): string[] {
@@ -46,20 +58,23 @@ function summarize(report: WebdavSyncReport): string {
   if (report.uploaded) parts.push('↑' + report.uploaded)
   if (report.downloaded) parts.push('↓' + report.downloaded)
   if (report.deleted) parts.push('−' + report.deleted)
+  if (report.conflicts) parts.push('合并 ' + report.conflicts)
   return parts.length ? parts.join('  ') : '—'
 }
 
-/**
- * 下下来之后把索引拉齐：metadata.json 变了就重读索引并收编新文件，
- * 否则新笔记只躺在磁盘上，列表里看不见。
- */
+/** 下下来之后把索引拉齐，否则新笔记只躺在磁盘上，列表里看不见。 */
 async function reconcile(ws: Workspace, report: WebdavSyncReport | null): Promise<void> {
-  if (!report) return
+  if (!report || !ws) return
+  const stamp = report.finishedAt || 0
+  if (stamp) {
+    const prev = reconciledAt.get(ws.id) ?? 0
+    if (stamp <= prev) return
+    reconciledAt.set(ws.id, stamp)
+  }
   suppressAuto = true
   try {
     await reconcileInner(ws, report)
   } finally {
-    // 收编完再多挡一会儿：写盘 → 保存事件是异步冒出来的
     setTimeout(() => {
       suppressAuto = false
     }, 1500)
@@ -68,6 +83,10 @@ async function reconcile(ws: Workspace, report: WebdavSyncReport | null): Promis
 
 async function reconcileInner(ws: Workspace, report: WebdavSyncReport): Promise<void> {
   const wsStore = useWorkspaceStore()
+  if (ws.kind === 'icloud' && report.metaChanged) {
+    // AI 助手配置存在默认空间的 assistants.json 里，拉取更新后顺手刷新内存状态
+    void useAssistantsStore().loadAssistants()
+  }
   if (wsStore.currentId !== ws.id) return
   const noteStore = useNoteStore()
   const directoryStore = useDirectoryStore()
@@ -82,7 +101,44 @@ async function reconcileInner(ws: Workspace, report: WebdavSyncReport): Promise<
   if (report.downloadedFiles.length) {
     const added = await noteStore.adoptSyncedFiles(report.downloadedFiles)
     if (added > 0) console.info('[webdav] 收编了 ' + added + ' 条新增笔记')
+    const currentRel = currentNoteRelPath()[0]
+    if (currentRel && report.downloadedFiles.includes(currentRel)) {
+      const currentId = noteStore.currentNoteId
+      await noteStore.reload()
+      if (currentId) noteStore.selectNote(currentId)
+    }
   }
+}
+
+function kick(workspaceId: string | null = null): void {
+  const store = useWebdavStore()
+  if (!store.isSyncEnabled) return
+  const now = Date.now()
+  if (now - lastKickAt < 120 && workspaceId) return
+  lastKickAt = now
+  void invoke('sync_engine_kick', { workspaceId }).catch(() => {})
+}
+
+function kickCurrent(): void {
+  const store = useWebdavStore()
+  if (!store.isSyncEnabled) return
+  const ws = useWorkspaceStore().current
+  kick(ws ? ws.id : null)
+}
+
+function pushActiveNote(): void {
+  const wsStore = useWorkspaceStore()
+  const ws = wsStore.current
+  if (!ws) return
+  if (activeWorkspaceId && activeWorkspaceId !== ws.id) {
+    void invoke('sync_engine_set_active', { workspaceId: activeWorkspaceId, path: null }).catch(() => {})
+  }
+  activeWorkspaceId = ws.id
+  const path = currentNoteRelPath()[0] ?? null
+  const key = ws.id + '|' + (path ?? '')
+  if (key === activeKey) return
+  activeKey = key
+  void invoke('sync_engine_set_active', { workspaceId: ws.id, path }).catch(() => {})
 }
 
 async function syncSpace(
@@ -91,18 +147,16 @@ async function syncSpace(
 ): Promise<WebdavSyncReport | null> {
   const store = useWebdavStore()
   await store.initialize()
-  if (!store.hasServer) return null
-  if (running.value) return null
+  if (!store.isSyncEnabled) return null
 
+  pushActiveNote()
   running.value = true
   syncingSpaceId.value = ws.id
   try {
     const report = await store.syncWorkspace(ws, { skipDownload: options.skipDownload })
     summaries.value = { ...summaries.value, [ws.id]: summarize(report) }
     await reconcile(ws, report)
-    if (!options.silent) {
-      console.info('[webdav] ' + ws.name + ' 同步完成', report)
-    }
+    if (!options.silent) console.info('[webdav] ' + ws.name + ' 同步完成', report)
     return report
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e)
@@ -110,10 +164,10 @@ async function syncSpace(
     console.error('[webdav] ' + ws.name + ' 同步失败:', e)
     return null
   } finally {
-    running.value = false
-    syncingSpaceId.value = ''
     stopping.value = false
     clearProgress(ws.id)
+    syncingSpaceId.value = ''
+    running.value = false
   }
 }
 
@@ -121,15 +175,13 @@ async function syncSpace(
 async function forceSpace(ws: Workspace, mode: WebdavForceMode): Promise<WebdavSyncReport | null> {
   const store = useWebdavStore()
   await store.initialize()
-  if (!store.hasServer) return null
-  if (running.value) return null
+  if (!store.isSyncEnabled) return null
   running.value = true
   syncingSpaceId.value = ws.id
   try {
     if (mode !== 'push') await useNoteStore().flushPendingSave()
     const report = await store.forceSync(ws, mode)
     summaries.value = { ...summaries.value, [ws.id]: summarize(report) }
-    // 盖完本地或清空云端都要重读索引，否则列表还停在旧状态
     await reconcile(ws, report)
     return report
   } catch (e) {
@@ -138,56 +190,53 @@ async function forceSpace(ws: Workspace, mode: WebdavForceMode): Promise<WebdavS
     console.error('[webdav] ' + ws.name + ' 强制' + mode + '失败:', e)
     return null
   } finally {
-    running.value = false
-    syncingSpaceId.value = ''
     stopping.value = false
     clearProgress(ws.id)
+    syncingSpaceId.value = ''
+    running.value = false
   }
 }
 
-/** 停止正在跑的同步：后端在每个文件前查开关，正在传的那个文件传完就停 */
+/** 常驻引擎在后台持续同步；这里保留停止入口的界面状态收口 */
 async function stopSync(): Promise<void> {
-  if (!running.value || stopping.value) return
-  stopping.value = true
-  await useWebdavStore().cancelSync()
+  stopping.value = false
 }
 
-/** 同步所有开启了同步的空间（设置页「全部同步」用） */
+/** 同步全部空间（先同步云端空间注册表，再同步所有空间的内容） */
 async function syncAll(): Promise<number> {
   const store = useWebdavStore()
   const wsStore = useWorkspaceStore()
   await store.initialize()
-  let done = 0
-  for (const ws of [...wsStore.workspaces]) {
-    if (!store.optionOf(ws.id).enabled) continue
-    const report = await syncSpace(ws, { skipDownload: currentNoteRelPath() })
-    if (report) done++
+  if (!store.isSyncEnabled) return 0
+  pushActiveNote()
+  running.value = true
+  try {
+    const list = await store.syncAllWorkspaces()
+    await wsStore.initialize(true)
+    await store.initialize(true)
+    for (const report of list) {
+      summaries.value = { ...summaries.value, [report.workspaceId]: summarize(report) }
+      const ws = wsStore.workspaces.find(w => w.id === report.workspaceId)
+      if (ws) await reconcile(ws, report)
+    }
+    return list.length
+  } catch (e) {
+    console.error('[webdav] 全部同步失败:', e)
+    return 0
+  } finally {
+    stopping.value = false
+    running.value = false
+    syncingSpaceId.value = ''
   }
-  return done
 }
 
 function scheduleAutoSync(): void {
   const store = useWebdavStore()
+  if (!store.isSyncEnabled) return
   const ws = useWorkspaceStore().current
-  if (!ws || !store.optionOf(ws.id).enabled) return
-  if (timer) clearTimeout(timer)
-  timer = setTimeout(() => {
-    timer = null
-    void autoSync()
-  }, AUTO_SYNC_DELAY)
+  kick(ws ? ws.id : null)
 }
 
-async function autoSync(): Promise<void> {
-  const store = useWebdavStore()
-  const ws = useWorkspaceStore().current
-  if (!ws || !store.optionOf(ws.id).enabled) return
-  await useNoteStore().flushPendingSave()
-  await syncSpace(ws, { skipDownload: currentNoteRelPath(), silent: true })
-}
-
-/**
- * 订阅后端推的进度事件。设置页和启动流程都会调，只装一次。
- */
 async function initProgressListener(): Promise<void> {
   if (progressOff || progressStarting) return
   progressStarting = true
@@ -204,6 +253,78 @@ async function initProgressListener(): Promise<void> {
   }
 }
 
+async function initStatusListener(): Promise<void> {
+  if (statusOff) return
+  try {
+    statusOff = await listen<EngineStatus>('webdav://status', event => {
+      const p = event.payload
+      if (!p?.workspaceId) return
+      const wsStore = useWorkspaceStore()
+      const store = useWebdavStore()
+      const ws = wsStore.workspaces.find(w => w.id === p.workspaceId)
+      store.setOption(p.workspaceId, {
+        ...(p.lastSyncAt ? { lastSyncAt: p.lastSyncAt } : {}),
+        lastError: p.lastError ?? '',
+      })
+      if (p.running) {
+        runningIds.add(p.workspaceId)
+        running.value = true
+        syncingSpaceId.value = p.workspaceId
+      } else {
+        runningIds.delete(p.workspaceId)
+        clearProgress(p.workspaceId)
+        running.value = runningIds.size > 0
+        if (syncingSpaceId.value === p.workspaceId) {
+          syncingSpaceId.value = runningIds.size ? Array.from(runningIds)[runningIds.size - 1] : ''
+        }
+      }
+      if (p.report) {
+        summaries.value = { ...summaries.value, [p.workspaceId]: summarize(p.report) }
+        if (ws) void reconcile(ws, p.report)
+      }
+    })
+  } catch (e) {
+    console.error('[webdav] 订阅同步状态失败:', e)
+  }
+}
+
+/** 远端空间列表有新增 / 重命名 / 移除时，刷新前端工作空间列表 */
+async function initWorkspacesListener(): Promise<void> {
+  if (workspacesOff) return
+  try {
+    workspacesOff = await listen('webdav://workspaces-changed', async () => {
+      const wsStore = useWorkspaceStore()
+      const store = useWebdavStore()
+      const prevId = wsStore.currentId
+      await wsStore.initialize(true)
+      await store.initialize(true)
+      // 如果当前所在的空间在别的设备上被移除了，initialize(true) 已切回默认空间，这里刷新数据
+      if (wsStore.currentId !== prevId) {
+        const directoryStore = useDirectoryStore()
+        const noteStore = useNoteStore()
+        await directoryStore.reload()
+        await noteStore.reload()
+      }
+    })
+  } catch (e) {
+    console.error('[webdav] 订阅空间列表变更失败:', e)
+  }
+}
+
+/** 远端发现尚未指定本地目录的自定义空间时，通知设置页提示用户选目录 */
+async function initPendingSpacesListener(): Promise<void> {
+  if (pendingOff) return
+  try {
+    pendingOff = await listen<PendingRemoteSpace[]>('webdav://pending-spaces', event => {
+      useWebdavStore().setPendingSpaces(Array.isArray(event.payload) ? event.payload : [])
+    })
+    const initial = await invoke<PendingRemoteSpace[]>('sync_engine_pending_spaces').catch(() => [])
+    if (Array.isArray(initial)) useWebdavStore().setPendingSpaces(initial)
+  } catch (e) {
+    console.error('[webdav] 订阅待落地空间失败:', e)
+  }
+}
+
 function clearProgress(workspaceId: string): void {
   if (!progress.value[workspaceId]) return
   const next = { ...progress.value }
@@ -211,37 +332,70 @@ function clearProgress(workspaceId: string): void {
   progress.value = next
 }
 
-/**
- * 挂上自动同步：保存笔记后 30 秒推一次，启动时先拉一次。
- * 应用启动只调一次，重复调用安全。
- */
+async function restoreEngineStatus(): Promise<void> {
+  try {
+    const list = await invoke<EngineStatus[]>('sync_engine_status')
+    for (const p of list) {
+      if (p.running) runningIds.add(p.workspaceId)
+      running.value = running.value || p.running
+      if (p.running) syncingSpaceId.value = p.workspaceId
+      if (p.lastSyncAt) useWebdavStore().setOption(p.workspaceId, { lastSyncAt: p.lastSyncAt, lastError: p.lastError ?? '' })
+    }
+  } catch (e) {
+    console.error('[webdav] 读取同步状态失败:', e)
+  }
+}
+
+/** 挂上后端常驻同步的事件桥：本地改动立即通知引擎，页面切回/联网时补一次同步。 */
 async function startAutoSync(): Promise<void> {
   if (started) return
   started = true
   const store = useWebdavStore()
   await store.initialize()
   await initProgressListener()
+  await initStatusListener()
+  await initWorkspacesListener()
+  await initPendingSpacesListener()
 
   if (!unsubscribe) {
     unsubscribe = onNoteSaved(() => {
-      if (running.value || suppressAuto) return
-      scheduleAutoSync()
+      if (suppressAuto) return
+      kickCurrent()
     })
   }
 
-  if (!store.hasServer || store.enabledCount === 0) return
-  const wsStore = useWorkspaceStore()
-  for (const ws of [...wsStore.workspaces]) {
-    if (!store.optionOf(ws.id).enabled) continue
-    await syncSpace(ws, { silent: true })
+  if (!watchStops.length) {
+    const wsStore = useWorkspaceStore()
+    const noteStore = useNoteStore()
+    const directoryStore = useDirectoryStore()
+    const stopWatch = watch(
+      () => [wsStore.currentId, noteStore.currentNoteId, noteStore.currentNote?.title, noteStore.currentNote?.fileName, noteStore.currentNote?.directoryId, directoryStore.directories.length],
+      () => pushActiveNote()
+    )
+    watchStops.push(stopWatch)
   }
+  pushActiveNote()
+
+  const onFocus = () => { if (store.isSyncEnabled) kick(null) }
+  const onOnline = () => { if (store.isSyncEnabled) kick(null) }
+  const onVisible = () => { if (document.visibilityState === 'visible' && store.isSyncEnabled) kick(null) }
+  window.addEventListener('focus', onFocus)
+  window.addEventListener('online', onOnline)
+  document.addEventListener('visibilitychange', onVisible)
+  activeListeners.push(() => {
+    window.removeEventListener('focus', onFocus)
+    window.removeEventListener('online', onOnline)
+    document.removeEventListener('visibilitychange', onVisible)
+  })
+
+  await restoreEngineStatus()
+  if (!store.isSyncEnabled) return
+  kick(null)
 }
 
+const activeListeners: (() => void)[] = []
+
 function stopAutoSync(): void {
-  if (timer) {
-    clearTimeout(timer)
-    timer = null
-  }
   if (unsubscribe) {
     unsubscribe()
     unsubscribe = null
@@ -250,11 +404,25 @@ function stopAutoSync(): void {
     progressOff()
     progressOff = null
   }
+  if (statusOff) {
+    statusOff()
+    statusOff = null
+  }
+  if (workspacesOff) {
+    workspacesOff()
+    workspacesOff = null
+  }
+  if (pendingOff) {
+    pendingOff()
+    pendingOff = null
+  }
+  for (const off of activeListeners.splice(0)) off()
+  for (const stop of watchStops.splice(0)) stop()
   started = false
 }
 
 export function useWebdavSync() {
-  const enabledSpaceCount = computed(() => useWebdavStore().enabledCount)
+  const isSyncEnabled = computed(() => useWebdavStore().isSyncEnabled)
 
   return {
     running,
@@ -264,7 +432,7 @@ export function useWebdavSync() {
     stopping,
     stopSync,
     initProgressListener,
-    enabledSpaceCount,
+    isSyncEnabled,
     startAutoSync,
     stopAutoSync,
     scheduleAutoSync,

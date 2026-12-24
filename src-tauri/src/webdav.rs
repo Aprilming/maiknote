@@ -68,6 +68,9 @@ impl Default for WebdavWorkspaceConfig {
 pub struct WebdavConfig {
     #[serde(default = "config_version")]
     pub version: u32,
+    /// 云同步总开关：打开后自动同步全部工作空间与全部内容（类似 iCloud）
+    #[serde(default)]
+    pub enabled: bool,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -75,6 +78,9 @@ pub struct WebdavConfig {
     /// 自签证书的 NAS 很常见，允许用户在设置里自己承担
     #[serde(default)]
     pub insecure_tls: bool,
+    /// 其他设备新增的自定义空间在本机自动落地时的父目录
+    #[serde(default = "default_local_sync_root")]
+    pub local_sync_root: String,
     #[serde(default)]
     pub workspaces: BTreeMap<String, WebdavWorkspaceConfig>,
 }
@@ -83,19 +89,33 @@ fn config_version() -> u32 {
     1
 }
 
+pub(crate) fn default_local_sync_root() -> String {
+    String::new()
+}
+
 impl Default for WebdavConfig {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
+            enabled: false,
             url: String::new(),
             username: String::new(),
             insecure_tls: false,
+            local_sync_root: default_local_sync_root(),
             workspaces: BTreeMap::new(),
         }
     }
 }
 
-fn app_config(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn migrate_config(mut cfg: WebdavConfig) -> WebdavConfig {
+    if cfg.version < 2 {
+        cfg.enabled = cfg.workspaces.values().any(|w| w.enabled);
+        cfg.version = 2;
+    }
+    cfg
+}
+
+pub(crate) fn app_config(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
         .map_err(|e| format!("拿不到配置目录: {e}"))
@@ -113,25 +133,47 @@ fn manifest_path(app: &AppHandle, workspace_id: &str) -> Result<PathBuf, String>
     Ok(app_config(app)?.join(MANIFEST_DIR).join(format!("{safe}.json")))
 }
 
+pub(crate) fn load_config_from_disk(app: &AppHandle) -> WebdavConfig {
+    let Ok(path) = config_path(app) else { return WebdavConfig::default(); };
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<WebdavConfig>(&text)
+            .map(migrate_config)
+            .unwrap_or_default(),
+        Err(_) => WebdavConfig::default(),
+    }
+}
+
+pub(crate) fn save_config_to_disk(app: &AppHandle, cfg: &WebdavConfig) -> Result<(), String> {
+    let path = config_path(app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("建配置目录失败: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(&path, text).map_err(|e| format!("写配置失败: {e}"))
+}
+
+pub(crate) fn update_workspace_status(app: &AppHandle, workspace_id: &str, last_sync_at: Option<u64>, last_error: &str) {
+    let mut cfg = load_config_from_disk(app);
+    let entry = cfg.workspaces.entry(workspace_id.to_string()).or_default();
+    if let Some(t) = last_sync_at { entry.last_sync_at = t; }
+    entry.last_error = last_error.to_string();
+    let _ = save_config_to_disk(app, &cfg);
+}
+
 #[tauri::command]
 pub fn read_webdav_config(app: AppHandle) -> Result<WebdavConfig, String> {
-    let path = config_path(&app)?;
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(serde_json::from_str::<WebdavConfig>(&text).unwrap_or_default()),
-        Err(_) => Ok(WebdavConfig::default()),
-    }
+    Ok(load_config_from_disk(&app))
 }
 
 #[tauri::command]
 pub fn write_webdav_config(app: AppHandle, content: String) -> Result<(), String> {
     let parsed: WebdavConfig =
         serde_json::from_str(&content).map_err(|e| format!("同步配置格式不对: {e}"))?;
-    let path = config_path(&app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("建配置目录失败: {e}"))?;
-    }
-    let text = serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())?;
-    fs::write(&path, text).map_err(|e| format!("写配置失败: {e}"))
+    let mut normalized = migrate_config(parsed);
+    normalized.version = 2;
+    save_config_to_disk(&app, &normalized)?;
+    crate::sync_engine::request_reload();
+    Ok(())
 }
 
 // ============================================================
@@ -169,6 +211,8 @@ pub struct SyncReport {
     pub skipped: u32,
     /// 索引文件（metadata.json 等）被远端更新了，前端要重读一遍索引
     pub meta_changed: bool,
+    /// 两边都改且合不上、自动保留本机版并写入隐藏版本历史的次数
+    pub conflicts: u32,
     pub errors: Vec<String>,
     pub downloaded_files: Vec<String>,
     pub finished_at: u64,
@@ -235,24 +279,24 @@ fn save_manifest(path: &Path, manifest: &Manifest) -> Result<(), String> {
 // ============================================================
 
 #[derive(Debug, Clone)]
-struct DavEntry {
-    rel: String,
-    is_dir: bool,
-    etag: String,
-    size: u64,
-    mtime: u64,
+pub(crate) struct DavEntry {
+    pub(crate) rel: String,
+    pub(crate) is_dir: bool,
+    pub(crate) etag: String,
+    pub(crate) size: u64,
+    pub(crate) mtime: u64,
 }
 
 /// 一次 PUT 之后从服务端拿到的实际状态，清单收敛靠它
 #[derive(Debug, Clone)]
-struct PutMeta {
-    etag: String,
-    size: u64,
+pub(crate) struct PutMeta {
+    pub(crate) etag: String,
+    pub(crate) size: u64,
     /// 服务端 last-modified（秒），0 = 没拿到
-    mtime: u64,
+    pub(crate) mtime: u64,
 }
 
-struct Dav {
+pub(crate) struct Dav {
     client: reqwest::Client,
     /// 规整过的根地址，一定以 / 结尾
     base: String,
@@ -262,7 +306,7 @@ struct Dav {
 }
 
 impl Dav {
-    fn new(url: &str, user: &str, pass: &str, insecure_tls: bool) -> Result<Self, String> {
+    pub(crate) fn new(url: &str, user: &str, pass: &str, insecure_tls: bool) -> Result<Self, String> {
         let trimmed = url.trim();
         if trimmed.is_empty() {
             return Err("还没填 WebDAV 地址".to_string());
@@ -353,7 +397,14 @@ impl Dav {
         rb.send().await.map_err(|e| friendly_net_error(&e))
     }
 
-    async fn propfind(&self, rel: &str, depth: &str) -> Result<Vec<DavEntry>, String> {
+    pub(crate) async fn propfind(&self, rel: &str, depth: &str) -> Result<Vec<DavEntry>, String> {
+        match self.propfind_opt(rel, depth).await? {
+            Some(v) => Ok(v),
+            None => Err("远端目录不存在（404）".to_string()),
+        }
+    }
+
+    pub(crate) async fn propfind_opt(&self, rel: &str, depth: &str) -> Result<Option<Vec<DavEntry>>, String> {
         const BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop>
 <d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/>
@@ -363,11 +414,14 @@ impl Dav {
             .send("PROPFIND", &url, Some(depth), Some(BODY.as_bytes().to_vec()), Some("application/xml; charset=utf-8"))
             .await?;
         let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
         if !status.is_success() {
             return Err(friendly_status(status));
         }
         let text = resp.text().await.map_err(|e| format!("读响应失败: {e}"))?;
-        Ok(parse_multistatus(&text, &self.base_path))
+        Ok(Some(parse_multistatus(&text, &self.base_path)))
     }
 
     async fn mkcol(&self, rel: &str) -> Result<(), String> {
@@ -388,7 +442,7 @@ impl Dav {
     }
 
     /// 逐级建目录：A/B/C 会先建 A、再 A/B、再 A/B/C
-    async fn ensure_dir_chain(&self, rel: &str) -> Result<(), String> {
+    pub(crate) async fn ensure_dir_chain(&self, rel: &str) -> Result<(), String> {
         let mut acc = String::new();
         for seg in rel.split('/').filter(|s| !s.is_empty()) {
             if !acc.is_empty() {
@@ -439,7 +493,7 @@ impl Dav {
 
     /// 上传一份文件。返回服务端实际记下的状态，用来收敛下一轮清单。
     /// 有 ETag 就一趟 PUT 结束；没 ETag 才补一次 PROPFIND（原来无论有没有都要多问两趟）。
-    async fn put(&self, rel: &str, body: Vec<u8>) -> Result<PutMeta, String> {
+    pub(crate) async fn put(&self, rel: &str, body: Vec<u8>) -> Result<PutMeta, String> {
         let url = self.url(rel, false);
         let size = body.len() as u64;
         let resp = self
@@ -471,7 +525,7 @@ impl Dav {
         }
     }
 
-    async fn get(&self, rel: &str) -> Result<Vec<u8>, String> {
+    pub(crate) async fn get(&self, rel: &str) -> Result<Vec<u8>, String> {
         let url = self.url(rel, false);
         let mut last = String::new();
         // 慢链路 + 偶发断流：同一次同步里最多试 3 遍，别因为一次抖动就把文件判失败
@@ -493,6 +547,20 @@ impl Dav {
         Err(last)
     }
 
+
+    pub(crate) async fn get_optional(&self, rel: &str) -> Result<Option<Vec<u8>>, String> {
+        let url = self.url(rel, false);
+        let resp = self.send("GET", &url, None, None, None).await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(friendly_status(status));
+        }
+        let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {e}"))?;
+        Ok(Some(bytes.to_vec()))
+    }
     /// 按 Range 分片下载：单块失败只重试这一块，慢链路也能一块块啃下来
     async fn get_sized(&self, rel: &str, size: u64) -> Result<Vec<u8>, String> {
         if size == 0 {
@@ -552,7 +620,7 @@ impl Dav {
         Ok(out)
     }
 
-    async fn delete(&self, rel: &str) -> Result<(), String> {
+    pub(crate) async fn delete(&self, rel: &str) -> Result<(), String> {
         let url = self.url(rel, false);
         let resp = self.send("DELETE", &url, None, None, None).await?;
         let status = resp.status();
@@ -565,7 +633,7 @@ impl Dav {
     /// 拉一棵远端子树：返回（文件表, 已经存在的目录集合）。
     /// 按层推进，同层目录并发发 PROPFIND —— 老写法一个目录一次往返，目录一多就是几十秒。
     /// 目录集合给调用方做差集，好跳过「远端明明有了还去 MKCOL」的往返。
-    async fn list_tree(
+    pub(crate) async fn list_tree(
         &self,
         rel: &str,
     ) -> Result<(BTreeMap<String, DavEntry>, BTreeSet<String>), String> {
@@ -1058,7 +1126,7 @@ fn split_key(key: &str) -> (&str, &str) {
 }
 
 /// 规整远端目录：去掉首尾斜杠，拒掉 . / .. 这类爬父目录的段
-fn normalize_remote_dir(input: &str) -> Result<String, String> {
+pub(crate) fn normalize_remote_dir(input: &str) -> Result<String, String> {
     let trimmed = input.trim().trim_matches('/');
     if trimmed.is_empty() {
         return Err("远端目录不能为空".to_string());
@@ -1095,7 +1163,7 @@ fn uploaded_entry(etag: String, size: u64, mtime: u64, remote: Option<(u64, u64,
     }
 }
 
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("建目录失败: {e}"))?;
     }
@@ -1140,7 +1208,7 @@ struct SpaceCard {
 
 fn card_version() -> u32 { 1 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 

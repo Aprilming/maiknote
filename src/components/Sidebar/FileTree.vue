@@ -15,6 +15,10 @@ import { useWorkspaceTransfer } from '@/composables/useWorkspaceTransfer'
 import WorkspaceTransferDialog from '@/components/Sidebar/WorkspaceTransferDialog.vue'
 import WorkspaceSwitcher from '@/components/Sidebar/WorkspaceSwitcher.vue'
 import ContributionGraph from '@/components/Sidebar/ContributionGraph.vue'
+import VersionHistoryDialog from '@/components/Sidebar/VersionHistoryDialog.vue'
+import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
+import { useWebdavStore } from '@/stores/webdavStore'
 
 const props = withDefaults(defineProps<{
   width?: number
@@ -31,6 +35,11 @@ const noteStore = useNoteStore()
 const desktopNotes = useDesktopNotes()
 const directoryStore = useDirectoryStore()
 const settingStore = useSettingStore()
+const workspaceStore = useWorkspaceStore()
+const webdavStore = useWebdavStore()
+const historyAvailable = computed(() => {
+  return !!workspaceStore.currentId && webdavStore.isSyncEnabled
+})
 // 跨空间搬运弹窗是全局单例状态，文件树这边只负责登记要搬的条目
 const { requestNoteTransfer, requestDirectoryTransfer } = useWorkspaceTransfer()
 
@@ -539,6 +548,23 @@ function ctxDeleteNote() {
   const note = ctxNote.value
   closeContextMenu()
   if (note) removeNote(note)
+}
+
+const historyDialog = ref<{ workspaceId: string; noteId: string; path: string; title: string } | null>(null)
+
+function ctxOpenHistory() {
+  const note = ctxNote.value
+  const workspaceId = workspaceStore.currentId
+  closeContextMenu()
+  if (!note || !workspaceId) return
+  const fileName = note.fileName || fileNameForTitle(note.title)
+  const dir = note.directoryId ? directoryRelPath(directoryStore.directories, note.directoryId) : ''
+  historyDialog.value = {
+    workspaceId,
+    noteId: note.id,
+    path: dir ? dir + '/' + fileName : fileName,
+    title: note.title || fileName.replace(/\.md$/i, ''),
+  }
 }
 
 function ctxOpenTrashNote() {
@@ -1412,6 +1438,10 @@ onBeforeUnmount(() => {
           <i class="i-mdi-folder-move-outline"></i>
           <span>{{ $t('workspace.moveTo') }}</span>
         </button>
+        <button v-if="historyAvailable" class="ctx-item" @click="ctxOpenHistory">
+          <i class="i-mdi-history"></i>
+          <span>{{ $t('fileTree.history') }}</span>
+        </button>
         <div class="ctx-sep"></div>
         <button class="ctx-item danger" :class="{ disabled: ctxNote.isLocked }" @click="ctxDeleteNote">
           <i class="i-mdi-trash-can-outline"></i>
@@ -1452,6 +1482,14 @@ onBeforeUnmount(() => {
 
     <!-- 跨工作空间搬运弹窗：靠 useWorkspaceTransfer 的全局单例状态自己显隐 -->
     <WorkspaceTransferDialog />
+    <VersionHistoryDialog
+      v-if="historyDialog"
+      :workspace-id="historyDialog.workspaceId"
+      :note-id="historyDialog.noteId"
+      :path="historyDialog.path"
+      :title="historyDialog.title"
+      @close="historyDialog = null"
+    />
   </aside>
 </template>
 

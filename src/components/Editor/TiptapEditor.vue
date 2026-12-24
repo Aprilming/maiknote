@@ -3448,7 +3448,7 @@ defineExpose({
   height: 100%;
   overflow-y: auto;
   background: var(--note-bg, transparent);
-  /* 跟随笔记边框宽度：边框为 0 时不留圆角缺口 */
+  /* 笔记背景圆角：边框为 0 时仍保持圆角，与侧边栏卡片衔接自然 */
   border-radius: var(--note-radius, 8px);
 }
 

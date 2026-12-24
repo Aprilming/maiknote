@@ -48,6 +48,7 @@ const PREFS_EVENT = 'maiknote:edge-prefs'
 /** 边缘面板外观偏好（设置页 → 主窗口 → Rust + 边缘窗口） */
 export interface EdgePrefsPayload {
   enabled: boolean
+  hoverShow: boolean
   side: 'right' | 'left' | 'top' | 'bottom'
   panelWidth: number
   triggerSpan: number
@@ -182,6 +183,15 @@ export function useEdgePanel() {
       await emit(NOTES_EVENT, []).catch(() => {})
       return
     }
+    // 关闭鼠标移入显示时：未用快捷键唤出就保持隐藏，不显示贴边小白条
+    if (!settingStore.settings.edgeHoverShow && !edgePinned) {
+      if (edgeVisible) {
+        edgeVisible = false
+        await invoke('hide_edge_window').catch(() => {})
+      }
+      await emit(NOTES_EVENT, payload).catch(() => {})
+      return
+    }
     // 没有收藏笔记时直接把边缘条收起来（快捷键钉住时保持显示）
     if (payload.length === 0 && !edgePinned) {
       if (edgeVisible) {
@@ -249,6 +259,7 @@ export function useEdgePanel() {
   async function pushPrefs() {
     const prefs: EdgePrefsPayload = {
       enabled: settingStore.settings.edgeEnabled,
+      hoverShow: settingStore.settings.edgeHoverShow !== false,
       side: settingStore.settings.edgePosition,
       panelWidth: settingStore.settings.edgeWidth,
       triggerSpan: settingStore.settings.edgeTriggerSpan,
@@ -262,11 +273,16 @@ export function useEdgePanel() {
   }
 
   void pushPrefs()
-  // 总开关一改就立刻显隐贴边条（外观类改动走 pushPrefs 就够了）
-  watch(() => settingStore.settings.edgeEnabled, () => scheduleSync(0))
+  // 总开关 / 鼠标移入显示一改就立刻显隐贴边条（外观类改动走 pushPrefs 就够了）
+  watch(
+    () => [settingStore.settings.edgeEnabled, settingStore.settings.edgeHoverShow],
+    () => scheduleSync(0),
+  )
   watch(
     () => [
       settingStore.settings.edgeEnabled,
+      settingStore.settings.edgeHoverShow,
+      settingStore.settings.edgeAutoHide,
       settingStore.settings.edgePosition,
       settingStore.settings.edgeWidth,
       settingStore.settings.edgeTriggerSpan,

@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
 import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel } from '@/stores/settingStore'
+import { useNoteStore } from '@/stores/noteStore'
 import { editorStylePresets } from '@/composables/editorStylePresets'
 import { useAssistantsStore, defaultAssistants, type Assistant } from '@/stores/assistantsStore'
 import { useVersionCheck } from '@/composables/useVersionCheck'
@@ -107,6 +108,7 @@ const ipProjectUrl = 'https://hub.docker.com/r/aprilming/ipip'
 const privacyDialogVisible = ref(false)
 
 const settingStore = useSettingStore()
+const noteStore = useNoteStore()
 
 /** 实际生效的 IP 查询地址：通用设置里填了合法地址就用它，否则用默认 */
 const ipApiUrlEffective = computed(() => normalizeIpApiUrl(settingStore.settings.ipApiUrl))
@@ -136,6 +138,29 @@ function setDefaultNoteBg(color: string | undefined) {
 function onDefaultNoteBgInput(e: Event) {
   const value = (e.target as HTMLInputElement).value
   if (value) setDefaultNoteBg(value)
+}
+
+/** 当前空间中尚未设置背景色的活跃笔记数量 */
+const unsetBgNoteCount = computed(
+  () => noteStore.notes.filter(n => !n.trashedAt && !n.backgroundColor?.trim()).length,
+)
+const syncingDefaultNoteBg = ref(false)
+const canSyncDefaultNoteBg = computed(
+  () => Boolean(settingStore.settings.defaultNoteBackgroundColor?.trim()) && unsetBgNoteCount.value > 0,
+)
+
+async function syncDefaultNoteBgToUnset() {
+  const color = settingStore.settings.defaultNoteBackgroundColor?.trim()
+  if (!color || syncingDefaultNoteBg.value) return
+  syncingDefaultNoteBg.value = true
+  try {
+    const count = await noteStore.applyBackgroundColorToUnsetNotes(color)
+    if (count > 0) {
+      showToast(t('settings.defaultNoteBgSyncDone', { count }))
+    }
+  } finally {
+    syncingDefaultNoteBg.value = false
+  }
 }
 
 // 分类导航
@@ -1364,6 +1389,24 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                 />
               </label>
             </div>
+            <div class="note-bg-actions">
+              <button
+                type="button"
+                class="note-bg-sync-btn"
+                :disabled="!canSyncDefaultNoteBg || syncingDefaultNoteBg"
+                @click="syncDefaultNoteBgToUnset"
+              >
+                <i class="i-mdi-sync"></i>
+                <span>{{ $t('settings.defaultNoteBgSync') }}</span>
+                <span v-if="unsetBgNoteCount > 0" class="note-bg-sync-count">{{ unsetBgNoteCount }}</span>
+              </button>
+              <span v-if="!settingStore.settings.defaultNoteBackgroundColor" class="note-bg-sync-hint">
+                {{ $t('settings.defaultNoteBgSyncNeedColor') }}
+              </span>
+              <span v-else-if="unsetBgNoteCount === 0" class="note-bg-sync-hint">
+                {{ $t('settings.defaultNoteBgSyncAllSet') }}
+              </span>
+            </div>
           </div>
 
           <div class="setting-item">
@@ -1753,6 +1796,20 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
 
           <div class="setting-item" :class="{ 'is-muted-item': !settingStore.settings.edgeEnabled }">
             <div class="setting-label">
+              <span class="setting-name">{{ $t('settings.edgeHoverShow') }}</span>
+              <span class="setting-desc">{{ $t('settings.edgeHoverShowDesc') }}</span>
+            </div>
+            <button
+              class="toggle-btn"
+              :class="{ active: settingStore.settings.edgeHoverShow }"
+              @click="settingStore.updateSettings('edgeHoverShow', !settingStore.settings.edgeHoverShow)"
+            >
+              <span class="toggle-slider"></span>
+            </button>
+          </div>
+
+          <div class="setting-item" :class="{ 'is-muted-item': !settingStore.settings.edgeEnabled }">
+            <div class="setting-label">
               <span class="setting-name">{{ $t('settings.edgePosition') }}</span>
               <span class="setting-value">{{ currentEdgePositionLabel }}</span>
               <span class="setting-desc">{{ $t('settings.edgePositionDesc') }}</span>
@@ -1791,7 +1848,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
             />
           </div>
 
-          <div class="setting-item">
+          <div class="setting-item" :class="{ 'is-muted-item': !settingStore.settings.edgeEnabled || !settingStore.settings.edgeHoverShow }">
             <div class="setting-label">
               <span class="setting-name">{{ $t('settings.edgeTriggerSpan') }}</span>
               <span class="setting-value">{{ settingStore.settings.edgeTriggerSpan }}%</span>
@@ -1809,7 +1866,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
             />
           </div>
 
-          <div class="setting-item">
+          <div class="setting-item" :class="{ 'is-muted-item': !settingStore.settings.edgeEnabled || !settingStore.settings.edgeHoverShow }">
             <div class="setting-label">
               <span class="setting-name">{{ $t('settings.edgeStripWidth') }}</span>
               <span class="setting-value">{{ settingStore.settings.edgeStripWidth }}px</span>
@@ -1827,7 +1884,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
             />
           </div>
 
-          <div class="setting-item">
+          <div class="setting-item" :class="{ 'is-muted-item': !settingStore.settings.edgeEnabled || !settingStore.settings.edgeHoverShow }">
             <div class="setting-label">
               <span class="setting-name">{{ $t('settings.edgeStripColor') }}</span>
               <span class="setting-value">{{ settingStore.settings.edgeStripColor.toUpperCase() }}</span>
@@ -2054,14 +2111,14 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
             </button>
           </div>
 
-          <div v-else-if="checkError" class="setting-item update-error">
+          <div v-if="checkError" class="setting-item update-error">
             <div class="update-info">
               <i class="i-mdi-alert-circle-outline"></i>
               <span>{{ checkError }}</span>
             </div>
           </div>
 
-          <div v-else-if="latestVersion && !checkLoading" class="setting-item update-latest">
+          <div v-if="!updateAvailable && !checkError && latestVersion && !checkLoading" class="setting-item update-latest">
             <div class="update-info">
               <i class="i-mdi-check-circle-outline"></i>
               <span>{{ $t('settings.upToDate', { version: latestVersion }) }}</span>
@@ -3020,6 +3077,65 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
   border: none;
   opacity: 0;
   cursor: pointer;
+}
+
+.note-bg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.note-bg-sync-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--st-row-line);
+  background: var(--st-sunken);
+  font-size: 11.5px;
+  color: var(--st-text);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out),
+              border-color var(--duration-fast) var(--ease-out),
+              color var(--duration-fast) var(--ease-out),
+              opacity var(--duration-fast) var(--ease-out);
+}
+
+.note-bg-sync-btn:hover:not(:disabled) {
+  background: var(--st-accent-soft);
+  border-color: var(--st-accent-line);
+  color: var(--st-accent);
+}
+
+.note-bg-sync-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.note-bg-sync-btn i {
+  font-size: 13px;
+}
+
+.note-bg-sync-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--st-accent-soft);
+  color: var(--st-accent);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.note-bg-sync-hint {
+  font-size: 11px;
+  color: var(--st-text-dim);
 }
 
 /* ============ 文本输入 ============ */

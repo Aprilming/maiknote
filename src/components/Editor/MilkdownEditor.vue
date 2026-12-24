@@ -46,12 +46,12 @@ const { currentTheme } = useTheme()
 // 色板按主题换算观感，笔记里存的仍是同一份规范底色（切换主题不迁移数据）
 const NOTE_COLORS = computed(() => noteColorOptionsFor(currentTheme.value))
 
-// 笔记边框：笔记背景与窗口边界之间的留白宽度，0 时背景直接铺满，不再有边框
+// 笔记边框：笔记背景与窗口边界之间的留白宽度，0 时背景铺满且仍保留圆角（外侧四角由窗口 12px 圆角裁切）
 const noteFrameStyle = computed(() => {
   const width = settingStore.settings.noteBorderWidth
   return {
     '--note-border-width': `${width}px`,
-    '--note-radius': width > 0 ? '8px' : '0px',
+    '--note-radius': '8px',
   }
 })
 

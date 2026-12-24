@@ -219,7 +219,9 @@ pub fn write_workspaces(app: AppHandle, content: String) -> Result<(), String> {
         }
     }
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
-    fs::write(dir.join("workspaces.json"), content).map_err(|e| format!("保存工作空间配置失败: {}", e))
+    fs::write(dir.join("workspaces.json"), content).map_err(|e| format!("保存工作空间配置失败: {}", e))?;
+    crate::sync_engine::request_reload();
+    Ok(())
 }
 
 /// 自定义空间的索引目录根：<app_config>/workspace-meta

@@ -1,313 +1,309 @@
 <template>
   <div class="webdav-settings">
-    <!-- 服务器 ------------------------------------------------ -->
-    <div class="settings-group-title">{{ $t('webdav.groupServer') }}</div>
-    <section class="wd-panel">
-      <div class="wd-item">
-        <div class="wd-head">
-          <span class="wd-name">{{ $t('webdav.serverUrl') }}</span>
-        </div>
-        <input
-          class="wd-input"
-          type="text"
-          spellcheck="false"
-          autocomplete="off"
-          :value="config.url"
-          :placeholder="$t('webdav.serverUrlPlaceholder')"
-          @change="onUrlChange"
-        />
-        <p class="wd-desc">{{ $t('webdav.serverUrlDesc') }}</p>
-      </div>
-
-      <div class="wd-item">
-        <div class="wd-head">
-          <span class="wd-name">{{ $t('webdav.username') }}</span>
-        </div>
-        <input
-          class="wd-input"
-          type="text"
-          spellcheck="false"
-          autocomplete="off"
-          :value="config.username"
-          @change="onUsernameChange"
-        />
-      </div>
-
-      <div class="wd-item">
-        <div class="wd-head">
-          <span class="wd-name">{{ $t('webdav.password') }}</span>
-        </div>
-        <input
-          class="wd-input"
-          type="password"
-          autocomplete="off"
-          :value="password"
-          :placeholder="$t('webdav.passwordPlaceholder')"
-          @change="onPasswordChange"
-        />
-        <p class="wd-desc">{{ $t('webdav.passwordDesc') }}</p>
-      </div>
-
-      <div class="wd-item wd-item-row">
-        <div class="wd-head wd-head-col">
-          <span class="wd-name">{{ $t('webdav.insecureTls') }}</span>
-          <span class="wd-desc">{{ $t('webdav.insecureTlsDesc') }}</span>
+    <!-- 1. 云同步总开关 ------------------------------------------------ -->
+    <section class="wd-panel wd-hero">
+      <div class="wd-item wd-item-row wd-master-row">
+        <div class="wd-hero-left">
+          <div class="wd-hero-icon" :class="masterDotClass">
+            <i class="i-mdi-cloud-sync-outline" />
+          </div>
+          <div class="wd-head wd-head-col">
+            <div class="wd-master-title">
+              <span class="wd-name wd-name-lg">{{ $t('webdav.masterSwitch') }}</span>
+              <span class="wd-pill" :class="masterDotClass">{{ masterStatusLabel }}</span>
+            </div>
+            <span class="wd-desc">{{ $t('webdav.masterSwitchDesc') }}</span>
+          </div>
         </div>
         <button
-          class="wd-switch"
-          :class="{ on: config.insecureTls }"
+          class="wd-switch wd-switch-lg"
+          :class="{ on: config.enabled }"
           type="button"
-          @click="onInsecureToggle"
+          :aria-pressed="config.enabled"
+          @click="onMasterToggle"
         >
           <span class="wd-knob" />
         </button>
       </div>
 
-      <div class="wd-item wd-item-row">
-        <div class="wd-test-line">
-          <button class="wd-btn" type="button" :disabled="store.testing" @click="onTest">
-            <i v-if="store.testing" class="i-mdi-loading animate-spin" />
-            {{ store.testing ? $t('webdav.testing') : $t('webdav.test') }}
-          </button>
-          <span class="wd-status" :class="{ bad: testFailed }">{{ store.testResult }}</span>
-        </div>
+      <div v-if="config.enabled && !store.hasServer" class="wd-item wd-warn-row">
+        <i class="i-mdi-alert-circle-outline" />
+        <span class="wd-warn-text">{{ $t('webdav.needServerHint') }}</span>
       </div>
-    </section>
 
-    <!-- 空间 ------------------------------------------------ -->
-    <div class="settings-group-title">{{ $t('webdav.groupSpaces') }}</div>
-    <section class="wd-panel">
-      <div class="wd-item wd-hint-row">
-        <p class="wd-desc">{{ $t('webdav.spacesDesc') }}</p>
+      <div v-if="needRootNotice" class="wd-item wd-warn-row">
+        <i class="i-mdi-folder-alert-outline" />
+        <span class="wd-warn-text">{{ needRootNotice }}</span>
+        <button class="wd-btn wd-btn-xs wd-btn-primary" type="button" @click="onPickLocalRoot(true)">
+          {{ $t('webdav.chooseFolder') }}
+        </button>
+      </div>
+
+      <div v-if="store.pendingSpaces.length > 0" class="wd-item wd-warn-row">
+        <i class="i-mdi-cloud-alert-outline" />
+        <span class="wd-warn-text">
+          {{ $t('webdav.pendingSpacesHint', { n: store.pendingSpaces.length, names: pendingNames }) }}
+        </span>
+        <button class="wd-btn wd-btn-xs wd-btn-primary" type="button" @click="onPickLocalRoot(true)">
+          {{ $t('webdav.chooseFolderAndSync') }}
+        </button>
+      </div>
+
+      <div v-if="store.isSyncEnabled" class="wd-item wd-item-row wd-master-bar">
+        <span class="wd-sub">
+          {{ $t('webdav.allSpacesCount', { n: workspaceStore.workspaces.length }) }}
+          <template v-if="latestSyncText"> · {{ latestSyncText }}</template>
+        </span>
         <button
-          class="wd-btn wd-btn-sm"
+          class="wd-btn wd-btn-sm wd-btn-primary"
           type="button"
-          :disabled="sync.running.value || store.enabledCount === 0"
+          :disabled="sync.running.value"
           @click="onSyncAll"
         >
-          {{ $t('webdav.syncAll') }}
-        </button>
-        <button
-          v-if="sync.running.value"
-          class="wd-btn wd-btn-sm wd-btn-danger"
-          type="button"
-          :disabled="sync.stopping.value"
-          @click="onStop"
-        >
-          {{ sync.stopping.value ? $t('webdav.stopping') : $t('webdav.stop') }}
+          <i v-if="sync.running.value" class="i-mdi-loading animate-spin" />
+          {{ sync.running.value ? $t('webdav.syncing') : $t('webdav.syncAll') }}
         </button>
       </div>
     </section>
 
-    <!-- 本机文件夹 -->
-    <div class="settings-group-title wd-subtitle">{{ $t('webdav.localSpaces') }}</div>
+    <!-- 2. 云平台配置 ------------------------------------------------ -->
+    <div class="settings-group-title">{{ $t('webdav.groupServer') }}</div>
     <section class="wd-panel">
-      <p class="wd-section-desc">{{ $t('webdav.localSpacesDesc') }}</p>
+      <div class="wd-item wd-form-block">
+        <div class="wd-field">
+          <label class="wd-label">{{ $t('webdav.serverUrl') }}</label>
+          <input
+            v-model="draftUrl"
+            class="wd-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            :placeholder="$t('webdav.serverUrlPlaceholder')"
+            @input="onDraftInput"
+            @keydown.enter.prevent="onSaveServer"
+          />
+        </div>
 
-      <div v-for="ws in workspaceStore.workspaces" :key="ws.id" class="wd-item wd-space">
-        <div class="wd-head">
-          <span class="wd-name">{{ ws.name }}</span>
-          <span class="wd-badge">
-            {{ ws.kind === 'icloud' ? $t('webdav.kindIcloud') : $t('webdav.kindCustom') }}
-          </span>
-          <button class="wd-btn wd-btn-xs" type="button" @click="openPwd(ws)">
-            <i class="i-mdi-lock-outline" />{{ hasPassword(ws) ? $t('webdav.changePassword') : $t('webdav.setPassword') }}
-          </button>
-          <span class="wd-spacer" />
-          <span v-if="summaryOf(ws.id)" class="wd-summary">{{ summaryOf(ws.id) }}</span>
+        <div class="wd-grid-2">
+          <div class="wd-field">
+            <label class="wd-label">{{ $t('webdav.username') }}</label>
+            <input
+              v-model="draftUsername"
+              class="wd-input"
+              type="text"
+              spellcheck="false"
+              autocomplete="off"
+              @input="onDraftInput"
+              @keydown.enter.prevent="onSaveServer"
+            />
+          </div>
+          <div class="wd-field">
+            <label class="wd-label">{{ $t('webdav.password') }}</label>
+            <div class="wd-password-wrap">
+              <input
+                v-model="draftPassword"
+                class="wd-input wd-input-pwd"
+                :type="showPassword ? 'text' : 'password'"
+                autocomplete="off"
+                :placeholder="$t('webdav.passwordPlaceholder')"
+                @input="onDraftInput"
+                @keydown.enter.prevent="onSaveServer"
+              />
+              <button
+                class="wd-pwd-toggle"
+                type="button"
+                :title="showPassword ? $t('webdav.hidePassword') : $t('webdav.showPassword')"
+                @click="showPassword = !showPassword"
+              >
+                <i :class="showPassword ? 'i-mdi-eye-off-outline' : 'i-mdi-eye-outline'" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="wd-field">
+          <label class="wd-label">{{ $t('webdav.localSyncRoot') }}</label>
+          <div class="wd-dir-line">
+            <input
+              class="wd-input wd-input-sm"
+              type="text"
+              readonly
+              :value="config.localSyncRoot"
+              :placeholder="$t('webdav.localSyncRootPlaceholder')"
+            />
+            <button class="wd-btn wd-btn-sm" type="button" @click="onPickLocalRoot(false)">
+              <i class="i-mdi-folder-open-outline" />{{ $t('webdav.chooseFolder') }}
+            </button>
+          </div>
+          <p v-if="localRootError" class="wd-error">{{ localRootError }}</p>
+          <p class="wd-desc">{{ $t('webdav.localSyncRootDesc') }}</p>
+        </div>
+      </div>
+
+      <div class="wd-item wd-item-row wd-server-foot">
+        <div class="wd-inline-toggle" role="switch" :aria-checked="draftInsecureTls" @click="onInsecureToggle">
           <button
-            class="wd-switch"
-            :class="{ on: store.optionOf(ws.id).enabled }"
+            class="wd-switch wd-switch-sm"
+            :class="{ on: draftInsecureTls }"
             type="button"
-            @click="onToggle(ws)"
+            tabindex="-1"
           >
             <span class="wd-knob" />
           </button>
+          <span class="wd-sub">{{ $t('webdav.insecureTls') }}</span>
         </div>
 
-        <div class="wd-dir-line">
-          <span class="wd-sub">{{ $t('webdav.remoteDir') }}</span>
-          <input
-            class="wd-input wd-input-sm"
-            type="text"
-            spellcheck="false"
-            :value="store.optionOf(ws.id).remoteDir || store.defaultRemoteDir(ws)"
-            :disabled="!store.optionOf(ws.id).enabled"
-            @change="onRemoteDirChange(ws, $event)"
-          />
+        <div class="wd-test-inline">
+          <span v-if="serverFootStatus" class="wd-status" :class="{ bad: serverFootStatusBad }">
+            {{ serverFootStatus }}
+          </span>
+          <button class="wd-btn wd-btn-sm" type="button" :disabled="store.testing || saving" @click="onTest">
+            <i v-if="store.testing" class="i-mdi-loading animate-spin" />
+            {{ store.testing ? $t('webdav.testing') : $t('webdav.test') }}
+          </button>
           <button
-            class="wd-btn wd-btn-sm"
+            class="wd-btn wd-btn-sm wd-btn-primary"
             type="button"
-            :disabled="!store.optionOf(ws.id).enabled || sync.running.value"
-            @click="onSyncOne(ws)"
+            :disabled="saving || !isDirty"
+            @click="onSaveServer"
           >
-            {{ sync.syncingSpaceId.value === ws.id ? $t('webdav.syncing') : $t('webdav.syncNow') }}
+            <i v-if="saving" class="i-mdi-loading animate-spin" />
+            {{ saving ? $t('webdav.saving') : $t('webdav.save') }}
           </button>
         </div>
+      </div>
+    </section>
 
-        <div class="wd-force-line">
-          <button
-            class="wd-btn wd-btn-xs"
-            type="button"
-            :disabled="!store.optionOf(ws.id).enabled || sync.running.value"
-            @click="askForce(ws, 'push')"
-          >
-            <i class="i-mdi-cloud-upload-outline" />{{ $t('webdav.forcePush') }}
-          </button>
-          <button
-            class="wd-btn wd-btn-xs"
-            type="button"
-            :disabled="!store.optionOf(ws.id).enabled || sync.running.value"
-            @click="askForce(ws, 'pull')"
-          >
-            <i class="i-mdi-cloud-download-outline" />{{ $t('webdav.forcePull') }}
-          </button>
-          <button
-            class="wd-btn wd-btn-xs wd-btn-danger"
-            type="button"
-            :disabled="!store.optionOf(ws.id).enabled || sync.running.value"
-            @click="askForce(ws, 'wipe')"
-          >
-            <i class="i-mdi-delete-sweep-outline" />{{ $t('webdav.forceWipe') }}
-          </button>
-        </div>
+    <!-- 3. 全部工作空间 ------------------------------------------------ -->
+    <div class="settings-group-title wd-group-head">
+      <span>{{ $t('webdav.groupSpaces') }}</span>
+      <span class="wd-sub">{{ $t('webdav.allSpacesCount', { n: workspaceStore.workspaces.length }) }}</span>
+    </div>
+    <section class="wd-panel">
+      <div v-for="ws in workspaceStore.workspaces" :key="ws.id" class="wd-item wd-space">
+        <div class="wd-space-row">
+          <div class="wd-space-main">
+            <div class="wd-head">
+              <span class="wd-name">{{ ws.name }}</span>
+              <span class="wd-badge">
+                {{ ws.kind === 'icloud' ? $t('webdav.kindIcloud') : $t('webdav.kindCustom') }}
+              </span>
+              <span v-if="summaryOf(ws.id)" class="wd-summary">{{ summaryOf(ws.id) }}</span>
+            </div>
+            <div class="wd-space-meta">
+              <span class="wd-sub">{{ lastSyncText(ws.id) }}</span>
+              <span v-if="store.optionOf(ws.id).lastError" class="wd-error">
+                · {{ store.optionOf(ws.id).lastError }}
+              </span>
+            </div>
+          </div>
 
-        <div v-if="pendingForce && pendingForce.spaceId === ws.id" class="wd-confirm">
-          <span class="wd-confirm-text">{{ confirmText(ws, pendingForce.mode) }}</span>
-          <span class="wd-spacer" />
-          <button class="wd-btn wd-btn-xs wd-btn-danger" type="button" @click="confirmForce(ws)">
-            {{ $t('webdav.confirmDo') }}
-          </button>
-          <button class="wd-btn wd-btn-xs" type="button" @click="cancelForce">
-            {{ $t('webdav.confirmCancel') }}
-          </button>
+          <div class="wd-space-actions">
+            <button
+              class="wd-btn wd-btn-xs"
+              type="button"
+              :disabled="!store.isSyncEnabled || sync.running.value"
+              @click="onSyncOne(ws)"
+            >
+              {{ sync.syncingSpaceId.value === ws.id ? $t('webdav.syncing') : $t('webdav.syncNow') }}
+            </button>
+            <button
+              class="wd-icon-btn"
+              type="button"
+              :title="expandedAdvanced === ws.id ? $t('webdav.hideAdvanced') : $t('webdav.advanced')"
+              @click="toggleAdvanced(ws.id)"
+            >
+              <i :class="expandedAdvanced === ws.id ? 'i-mdi-chevron-up' : 'i-mdi-dots-horizontal'" />
+            </button>
+          </div>
         </div>
 
         <div v-if="isBusy(ws.id)" class="wd-progress">
           <div class="wd-progress-track">
             <span class="wd-progress-fill" :style="{ width: progressPercent(ws.id) }" />
           </div>
-          <div class="wd-progress-foot">
-            <span class="wd-progress-text">{{ progressText(ws.id) }}</span>
-            <span class="wd-spacer" />
+          <span class="wd-progress-text">{{ progressText(ws.id) }}</span>
+        </div>
+
+        <div v-if="expandedAdvanced === ws.id" class="wd-advanced">
+          <div class="wd-dir-line">
+            <span class="wd-sub">{{ $t('webdav.remoteDir') }}</span>
+            <input
+              class="wd-input wd-input-sm"
+              type="text"
+              spellcheck="false"
+              :value="store.optionOf(ws.id).remoteDir || store.defaultRemoteDir(ws)"
+              :disabled="!store.isSyncEnabled"
+              @change="onRemoteDirChange(ws, $event)"
+            />
+          </div>
+
+          <div class="wd-force-line">
+            <button
+              class="wd-btn wd-btn-xs"
+              type="button"
+              :disabled="!store.isSyncEnabled || sync.running.value"
+              @click="askForce(ws, 'push')"
+            >
+              <i class="i-mdi-cloud-upload-outline" />{{ $t('webdav.forcePush') }}
+            </button>
+            <button
+              class="wd-btn wd-btn-xs"
+              type="button"
+              :disabled="!store.isSyncEnabled || sync.running.value"
+              @click="askForce(ws, 'pull')"
+            >
+              <i class="i-mdi-cloud-download-outline" />{{ $t('webdav.forcePull') }}
+            </button>
             <button
               class="wd-btn wd-btn-xs wd-btn-danger"
               type="button"
-              :disabled="sync.stopping.value"
-              @click="onStop"
+              :disabled="!store.isSyncEnabled || sync.running.value"
+              @click="askForce(ws, 'wipe')"
             >
-              {{ sync.stopping.value ? $t('webdav.stopping') : $t('webdav.stop') }}
+              <i class="i-mdi-delete-sweep-outline" />{{ $t('webdav.forceWipe') }}
             </button>
           </div>
-        </div>
 
-        <!-- 设置 / 修改这个空间的密码 -->
-        <div v-if="editingPwd === ws.id" class="wd-join-form">
-          <div class="wd-join-title">{{ hasPassword(ws) ? $t('webdav.changePassword') : $t('webdav.setPassword') }}</div>
-          <template v-if="hasPassword(ws)">
-            <label class="wd-field-label">{{ $t('webdav.currentPassword') }}</label>
-            <input v-model="pwdCurrent" class="wd-input wd-input-sm" type="password" autocomplete="off" spellcheck="false" />
-          </template>
-          <label class="wd-field-label">{{ $t('webdav.newPassword') }}</label>
-          <input v-model="pwdNew" class="wd-input wd-input-sm" type="password" autocomplete="off" spellcheck="false" />
-          <p v-if="pwdMsg" class="wd-error">{{ pwdMsg }}</p>
-          <div class="wd-join-actions">
-            <button class="wd-btn wd-btn-sm" type="button" :disabled="pwdBusy" @click="cancelPwd">
-              {{ $t('webdav.cancel') }}
+          <div v-if="pendingForce && pendingForce.spaceId === ws.id" class="wd-confirm">
+            <span class="wd-confirm-text">{{ confirmText(ws, pendingForce.mode) }}</span>
+            <span class="wd-spacer" />
+            <button class="wd-btn wd-btn-xs wd-btn-danger" type="button" @click="confirmForce(ws)">
+              {{ $t('webdav.confirmDo') }}
             </button>
-            <button class="wd-btn wd-btn-sm wd-btn-primary" type="button" :disabled="pwdBusy" @click="confirmPwd(ws)">
-              {{ pwdBusy ? $t('webdav.saving') : $t('webdav.save') }}
+            <button class="wd-btn wd-btn-xs" type="button" @click="cancelForce">
+              {{ $t('webdav.confirmCancel') }}
             </button>
           </div>
-        </div>
-
-        <div class="wd-space-foot">
-          <span class="wd-sub">{{ lastSyncText(ws.id) }}</span>
-          <span v-if="store.optionOf(ws.id).lastError" class="wd-error">
-            {{ store.optionOf(ws.id).lastError }}
-          </span>
         </div>
       </div>
     </section>
 
-    <!-- 加入云端空间 -->
-    <div class="settings-group-title wd-subtitle">{{ $t('webdav.joinCloud') }}</div>
+    <!-- 4. 同步规则（可折叠，不占版面） -------------------------------- -->
     <section class="wd-panel">
-      <p class="wd-section-desc">{{ $t('webdav.joinCloudDesc') }}</p>
-      <!-- 扫描云端空间并加入：B 端不用手动建同名文件夹 -->
-      <div class="wd-item wd-cloud">
-        <div class="wd-head">
-          <span class="wd-sub">{{ $t('webdav.cloudSpaces') }}</span>
-          <span class="wd-spacer" />
-          <button class="wd-btn wd-btn-sm" type="button" :disabled="!store.hasServer || scanning" @click="onScanCloud">
-            {{ scanning ? $t('webdav.scanning') : $t('webdav.scanCloud') }}
-          </button>
-        </div>
-        <p v-if="scanMsg" class="wd-hint-text">{{ scanMsg }}</p>
-
-        <div v-for="sp in cloudSpaces" :key="sp.remoteDir" class="wd-cloud-row">
-          <div class="wd-cloud-meta">
-            <span class="wd-name">{{ sp.name }}</span>
-            <span class="wd-badge" :class="{ locked: sp.locked }">
-              {{ !sp.initialized ? $t('webdav.uninitialized') : (sp.locked ? $t('webdav.locked') : $t('webdav.unlocked')) }}
-            </span>
-            <span class="wd-sub">{{ $t('webdav.cloudNotes', { n: sp.noteCount }) }}</span>
-            <span v-if="rotationChanged(sp)" class="wd-rotate-hint">{{ $t('webdav.rotationChanged') }}</span>
-          </div>
-          <button class="wd-btn wd-btn-sm" type="button" :disabled="joiningBusy" @click="openJoin(sp)">
-            {{ $t('webdav.join') }}
-          </button>
-        </div>
-
-        <!-- 加入表单：输空间密码 + 选本地父目录，本地文件夹自动建 -->
-        <div v-if="joining" class="wd-join-form">
-          <div class="wd-join-title">{{ $t('webdav.joinTitle', { name: joining.name }) }}</div>
-          <label class="wd-field-label">{{ $t('webdav.spacePassword') }}</label>
-          <input
-            v-model="joinPassword"
-            class="wd-input wd-input-sm"
-            type="password"
-            autocomplete="off"
-            spellcheck="false"
-            :placeholder="$t('webdav.spacePasswordPlaceholder')"
-          />
-          <label class="wd-field-label">{{ $t('webdav.localParent') }}</label>
-          <input v-model="joinParent" class="wd-input wd-input-sm" type="text" spellcheck="false" />
-          <p class="wd-hint-text">{{ $t('webdav.localParentDesc') }}</p>
-          <p v-if="joinMsg" class="wd-error">{{ joinMsg }}</p>
-          <div class="wd-join-actions">
-            <button class="wd-btn wd-btn-sm" type="button" :disabled="joiningBusy" @click="cancelJoin">
-              {{ $t('webdav.cancel') }}
-            </button>
-            <button class="wd-btn wd-btn-sm wd-btn-primary" type="button" :disabled="joiningBusy" @click="confirmJoin">
-              {{ joiningBusy ? $t('webdav.joining') : $t('webdav.joinConfirm') }}
-            </button>
-          </div>
-        </div>
+      <button class="wd-collapse-head" type="button" @click="showPolicy = !showPolicy">
+        <span class="wd-sub">{{ $t('webdav.groupPolicy') }}</span>
+        <i :class="showPolicy ? 'i-mdi-chevron-up' : 'i-mdi-chevron-down'" />
+      </button>
+      <div v-if="showPolicy" class="wd-policy">
+        <p class="wd-desc"><i class="i-mdi-cloud-sync-outline" />{{ $t('webdav.policyAuto') }}</p>
+        <p class="wd-desc"><i class="i-mdi-source-branch" />{{ $t('webdav.policyConflict') }}</p>
+        <p class="wd-desc"><i class="i-mdi-content-save-outline" />{{ $t('webdav.policySave') }}</p>
+        <p class="wd-desc"><i class="i-mdi-delete-outline" />{{ $t('webdav.policyDelete') }}</p>
+        <p class="wd-desc"><i class="i-mdi-swap-horizontal" />{{ $t('webdav.policyForce') }}</p>
       </div>
-
-    </section>
-
-    <!-- 规则 ------------------------------------------------ -->
-    <div class="settings-group-title">{{ $t('webdav.groupPolicy') }}</div>
-    <section class="wd-panel wd-policy">
-      <p class="wd-desc"><i class="i-mdi-source-branch" />{{ $t('webdav.policyConflict') }}</p>
-      <p class="wd-desc"><i class="i-mdi-delete-outline" />{{ $t('webdav.policyDelete') }}</p>
-      <p class="wd-desc"><i class="i-mdi-content-save-outline" />{{ $t('webdav.policySave') }}</p>
-      <p class="wd-desc"><i class="i-mdi-timer-outline" />{{ $t('webdav.policyAuto') }}</p>
-      <p class="wd-desc"><i class="i-mdi-swap-horizontal" />{{ $t('webdav.policyForce') }}</p>
     </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Workspace } from '@/stores/workspaceStore'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useWebdavSync } from '@/composables/useWebdavSync'
-import type { WebdavForceMode, CloudSpaceInfo } from '@/types/webdav'
+import { type WebdavForceMode } from '@/types/webdav'
 
 const { t, locale } = useI18n()
 const store = useWebdavStore()
@@ -315,44 +311,193 @@ const workspaceStore = useWorkspaceStore()
 const sync = useWebdavSync()
 
 const config = computed(() => store.config)
-const password = computed(() => store.password)
 const testFailed = computed(() => !!store.testResult && !store.testResult.includes(t('webdav.testOk')))
+const expandedAdvanced = ref<string | null>(null)
+const showPolicy = ref(false)
+const localRootError = ref('')
+const needRootNotice = ref('')
 
-onMounted(() => {
-  void store.initialize()
+// 服务器表单使用本地草稿态，避免后台同步刷新 store.config 时把正在编辑的账号密码覆盖回去
+const draftUrl = ref(store.config.url)
+const draftUsername = ref(store.config.username)
+const draftPassword = ref(store.password)
+const draftInsecureTls = ref(store.config.insecureTls)
+const showPassword = ref(false)
+const userTouched = ref(false)
+const saving = ref(false)
+const saveNotice = ref('')
+const saveError = ref('')
+let saveNoticeTimer: ReturnType<typeof setTimeout> | null = null
+
+const isDirty = computed(() =>
+  draftUrl.value.trim() !== config.value.url.trim()
+  || draftUsername.value.trim() !== config.value.username.trim()
+  || draftPassword.value !== store.password
+  || draftInsecureTls.value !== config.value.insecureTls
+)
+
+const serverFootStatus = computed(() => {
+  if (saveError.value) return saveError.value
+  if (saveNotice.value) return saveNotice.value
+  return store.testResult
+})
+
+const serverFootStatusBad = computed(() => {
+  if (saveError.value) return true
+  if (saveNotice.value) return false
+  return testFailed.value
+})
+
+function syncDraftFromStore() {
+  draftUrl.value = store.config.url
+  draftUsername.value = store.config.username
+  draftPassword.value = store.password
+  draftInsecureTls.value = store.config.insecureTls
+}
+
+function onDraftInput() {
+  userTouched.value = true
+  saveNotice.value = ''
+  saveError.value = ''
+}
+
+const pendingNames = computed(() => store.pendingSpaces.map(s => s.name).join('、'))
+
+const masterDotClass = computed(() => {
+  if (!config.value.enabled) return 'off'
+  if (!store.hasServer) return 'warn'
+  if (sync.running.value) return 'syncing'
+  return 'on'
+})
+
+const masterStatusLabel = computed(() => {
+  if (!config.value.enabled) return t('webdav.statusOff')
+  if (!store.hasServer) return t('webdav.statusNeedServer')
+  if (sync.running.value) return t('webdav.syncing')
+  return t('webdav.statusOn')
+})
+
+const latestSyncText = computed(() => {
+  let latest = 0
+  for (const ws of workspaceStore.workspaces) {
+    const stamp = store.optionOf(ws.id).lastSyncAt
+    if (stamp > latest) latest = stamp
+  }
+  if (!latest) return ''
+  return formatSyncTime(latest)
+})
+
+onMounted(async () => {
+  await store.initialize()
+  if (!userTouched.value) {
+    syncDraftFromStore()
+  }
   void sync.initProgressListener()
 })
+
+onUnmounted(() => {
+  if (saveNoticeTimer) {
+    clearTimeout(saveNoticeTimer)
+    saveNoticeTimer = null
+  }
+})
+
+function formatSyncTime(stamp: number): string {
+  const ms = stamp < 1e12 ? stamp * 1000 : stamp
+  const when = new Date(ms).toLocaleString(locale.value)
+  return t('webdav.lastSync', { time: when })
+}
 
 function valueOf(event: Event): string {
   return (event.target as HTMLInputElement).value
 }
 
-async function onUrlChange(event: Event) {
-  await store.setServer({ url: valueOf(event).trim() })
-}
-
-async function onUsernameChange(event: Event) {
-  await store.setServer({ username: valueOf(event).trim() })
-}
-
-async function onPasswordChange(event: Event) {
-  await store.savePassword(valueOf(event))
-}
-
-async function onInsecureToggle() {
-  await store.setServer({ insecureTls: !config.value.insecureTls })
-}
-
-async function onTest() {
-  try {
-    await store.testConnection()
-  } catch {
-    // 错误信息已经在 store.testResult 里
+async function onMasterToggle() {
+  const next = !config.value.enabled
+  needRootNotice.value = ''
+  localRootError.value = ''
+  if (next && !store.hasLocalSyncRoot) {
+    try {
+      const picked = await store.pickLocalSyncRoot(t('webdav.chooseFolderTitle'))
+      if (!picked) {
+        needRootNotice.value = t('webdav.needLocalRootHint')
+        return
+      }
+    } catch (e) {
+      localRootError.value = e instanceof Error ? e.message : String(e)
+      return
+    }
+  }
+  await store.setMasterEnabled(next)
+  if (next && store.hasServer) {
+    void sync.syncAll()
   }
 }
 
-async function onToggle(ws: Workspace) {
-  await store.setEnabled(ws, !store.optionOf(ws.id).enabled)
+async function onPickLocalRoot(enableAndSync: boolean) {
+  localRootError.value = ''
+  try {
+    const picked = await store.pickLocalSyncRoot(t('webdav.chooseFolderTitle'))
+    if (!picked) return
+    needRootNotice.value = ''
+    if (enableAndSync && !config.value.enabled) {
+      await store.setMasterEnabled(true)
+    }
+    if (store.isSyncEnabled) {
+      void sync.syncAll()
+    }
+  } catch (e) {
+    localRootError.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+function onInsecureToggle() {
+  userTouched.value = true
+  saveNotice.value = ''
+  saveError.value = ''
+  draftInsecureTls.value = !draftInsecureTls.value
+}
+
+async function onSaveServer() {
+  if (saving.value || !isDirty.value) return
+  saving.value = true
+  saveNotice.value = ''
+  saveError.value = ''
+  try {
+    await store.saveServerConfig({
+      url: draftUrl.value,
+      username: draftUsername.value,
+      password: draftPassword.value,
+      insecureTls: draftInsecureTls.value,
+    })
+    userTouched.value = false
+    syncDraftFromStore()
+    saveNotice.value = t('webdav.saved')
+    if (saveNoticeTimer) clearTimeout(saveNoticeTimer)
+    saveNoticeTimer = setTimeout(() => {
+      saveNotice.value = ''
+      saveNoticeTimer = null
+    }, 2500)
+  } catch (e) {
+    saveError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onTest() {
+  saveNotice.value = ''
+  saveError.value = ''
+  try {
+    await store.testConnection({
+      url: draftUrl.value,
+      username: draftUsername.value,
+      password: draftPassword.value,
+      insecureTls: draftInsecureTls.value,
+    })
+  } catch {
+    // 错误信息已经在 store.testResult 里
+  }
 }
 
 async function onRemoteDirChange(ws: Workspace, event: Event) {
@@ -368,12 +513,13 @@ async function onSyncAll() {
   await sync.syncAll()
 }
 
-/** 停止：后端正在传的那个文件传完就会收尾，界面上先显示「正在停止」 */
-async function onStop() {
-  await sync.stopSync()
+function toggleAdvanced(workspaceId: string) {
+  expandedAdvanced.value = expandedAdvanced.value === workspaceId ? null : workspaceId
+  if (pendingForce.value && pendingForce.value.spaceId !== workspaceId) {
+    pendingForce.value = null
+  }
 }
 
-/** 强制动作要二次确认：这三个按钮都是不可逆方向的操作 */
 const pendingForce = ref<{ spaceId: string; mode: WebdavForceMode } | null>(null)
 
 function askForce(ws: Workspace, mode: WebdavForceMode) {
@@ -398,9 +544,7 @@ async function confirmForce(ws: Workspace) {
   await sync.forceSpace(ws, pending.mode)
 }
 
-/** 正在同步某个空间：有进度事件且还没 done */
 function isBusy(workspaceId: string): boolean {
-  // 正在跑这个空间就显示：后端最后一条事件可能是 done，但后面还有收尾动作
   if (sync.running.value && sync.syncingSpaceId.value === workspaceId) return true
   const p = sync.progress.value[workspaceId]
   return !!p && p.phase !== 'done'
@@ -414,7 +558,6 @@ function progressPercent(workspaceId: string): string {
   return (ratio < 6 ? 6 : ratio) + '%'
 }
 
-/** 阶段文案：清点本地、对比云端、传文件是三件事，别用一句话把整段网络往返都盖住 */
 function phaseText(phase: string): string {
   if (phase === 'remote') return t('webdav.phaseRemote')
   if (phase === 'manifest') return t('webdav.phaseManifest')
@@ -439,122 +582,7 @@ function summaryOf(workspaceId: string): string {
 function lastSyncText(workspaceId: string): string {
   const stamp = store.optionOf(workspaceId).lastSyncAt
   if (!stamp) return t('webdav.neverSynced')
-  const when = new Date(stamp * 1000).toLocaleString(locale.value)
-  return t('webdav.lastSync', { time: when })
-}
-
-// ===== 云端空间：扫描 / 加入 / 每空间密码 =====
-const cloudSpaces = ref<CloudSpaceInfo[]>([])
-const scanning = ref(false)
-const scanMsg = ref('')
-/** 正在加入的云端空间；有值就展开加入表单 */
-const joining = ref<CloudSpaceInfo | null>(null)
-const joinPassword = ref('')
-const joinParent = ref('~/Documents/MaikNote')
-const joiningBusy = ref(false)
-const joinMsg = ref('')
-/** 正在设密码的本地空间 */
-const editingPwd = ref<string | null>(null)
-const pwdCurrent = ref('')
-const pwdNew = ref('')
-const pwdBusy = ref(false)
-const pwdMsg = ref('')
-
-async function onScanCloud() {
-  scanning.value = true
-  scanMsg.value = ''
-  cloudSpaces.value = []
-  try {
-    cloudSpaces.value = await store.scanSpaces()
-    if (cloudSpaces.value.length === 0) scanMsg.value = t('webdav.scanEmpty')
-  } catch (e) {
-    scanMsg.value = t('webdav.scanFail') + '：' + (e instanceof Error ? e.message : String(e))
-  } finally {
-    scanning.value = false
-  }
-}
-
-function openJoin(sp: CloudSpaceInfo) {
-  joining.value = sp
-  joinPassword.value = ''
-  joinMsg.value = ''
-}
-
-function cancelJoin() {
-  joining.value = null
-}
-
-function rotationChanged(sp: CloudSpaceInfo): boolean {
-  return workspaceStore.workspaces.some(ws => {
-    const opt = store.optionOf(ws.id)
-    return !!opt.spaceId && opt.spaceId === sp.spaceId && opt.rotation !== sp.rotation
-  })
-}
-
-/** 加入：校验密码 → 自动建本地文件夹 → 建工作空间 → 绑定 → 首次拉取 */
-async function confirmJoin() {
-  const sp = joining.value
-  if (!sp) return
-  if (!joinPassword.value) {
-    joinMsg.value = t('webdav.passwordEmpty')
-    return
-  }
-  joiningBusy.value = true
-  joinMsg.value = ''
-  try {
-    const joined = await store.joinSpace(sp.remoteDir, joinPassword.value)
-    const localPath = await store.prepareLocalDir(joinParent.value.trim(), joined.name)
-    const ws = await workspaceStore.addFromPath(localPath)
-    store.setOption(ws.id, {
-      enabled: true,
-      remoteDir: joined.remoteDir,
-      spaceId: joined.spaceId,
-      rotation: joined.rotation,
-    })
-    await store.persist()
-    joining.value = null
-    joinMsg.value = ''
-    await onScanCloud()
-    await sync.syncSpace(ws, { skipDownload: sync.currentNoteRelPath() })
-  } catch (e) {
-    joinMsg.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    joiningBusy.value = false
-  }
-}
-
-function openPwd(ws: Workspace) {
-  editingPwd.value = ws.id
-  pwdCurrent.value = ''
-  pwdNew.value = ''
-  pwdMsg.value = ''
-}
-
-function cancelPwd() {
-  editingPwd.value = null
-}
-
-async function confirmPwd(ws: Workspace) {
-  if (!pwdNew.value) {
-    pwdMsg.value = t('webdav.passwordEmpty')
-    return
-  }
-  pwdBusy.value = true
-  pwdMsg.value = ''
-  try {
-    const opt = store.optionOf(ws.id)
-    await store.setSpacePassword(ws, pwdNew.value, opt.spaceId ? pwdCurrent.value : '')
-    editingPwd.value = null
-    pwdMsg.value = ''
-  } catch (e) {
-    pwdMsg.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    pwdBusy.value = false
-  }
-}
-
-function hasPassword(ws: Workspace): boolean {
-  return !!store.optionOf(ws.id).spaceId
+  return formatSyncTime(stamp)
 }
 </script>
 
@@ -562,15 +590,22 @@ function hasPassword(ws: Workspace): boolean {
 .webdav-settings {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .settings-group-title {
   font-size: 11px;
   font-weight: 600;
   color: var(--st-text-dim, #6b7280);
-  padding: 0 4px 6px;
+  padding: 2px 4px 0;
+  margin-bottom: -4px;
   letter-spacing: 0.02em;
+}
+
+.wd-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
 
 .wd-panel {
@@ -585,7 +620,7 @@ function hasPassword(ws: Workspace): boolean {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 14px;
+  padding: 11px 14px;
 }
 
 .wd-item + .wd-item {
@@ -599,17 +634,148 @@ function hasPassword(ws: Workspace): boolean {
   gap: 12px;
 }
 
-.wd-hint-row {
+.wd-master-row {
+  padding: 14px;
+}
+
+.wd-hero-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wd-hero-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 17px;
+  flex: none;
+  background: var(--st-sunken, rgba(0, 0, 0, 0.06));
+  color: var(--st-text-soft, #8b93a1);
+}
+
+.wd-hero-icon.on {
+  background: rgba(47, 158, 99, 0.14);
+  color: #2f9e63;
+}
+
+.wd-hero-icon.syncing {
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--st-accent, #3b82f6);
+}
+
+.wd-hero-icon.warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #d97706;
+}
+
+.wd-master-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.wd-name-lg {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wd-pill {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--st-sunken, rgba(0, 0, 0, 0.06));
+  color: var(--st-text-soft, #8b93a1);
+}
+
+.wd-pill.on {
+  background: rgba(47, 158, 99, 0.14);
+  color: #2f9e63;
+}
+
+.wd-pill.syncing {
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--st-accent, #3b82f6);
+}
+
+.wd-pill.warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b4690e;
+}
+
+.wd-master-bar {
+  padding: 9px 14px;
+  background: var(--st-sunken, rgba(0, 0, 0, 0.025));
+}
+
+.wd-warn-row {
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+  padding: 9px 14px;
+  font-size: 11.5px;
+  color: #b4690e;
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.wd-warn-text {
+  flex: 1;
+  line-height: 1.45;
+}
+
+.wd-form-block {
+  gap: 10px;
+  padding: 13px 14px;
+}
+
+.wd-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.wd-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--st-text-dim, #6b7280);
+}
+
+.wd-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.wd-server-foot {
+  padding: 9px 14px;
+  background: var(--st-sunken, rgba(0, 0, 0, 0.02));
+}
+
+.wd-inline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.wd-test-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .wd-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .wd-head-col {
@@ -627,9 +793,8 @@ function hasPassword(ws: Workspace): boolean {
 .wd-desc {
   margin: 0;
   font-size: 11px;
-  line-height: 1.55;
+  line-height: 1.5;
   color: var(--st-text-soft, #8b93a1);
-  flex: 1;
 }
 
 .wd-sub {
@@ -651,6 +816,7 @@ function hasPassword(ws: Workspace): boolean {
 
 .wd-input {
   width: 100%;
+  box-sizing: border-box;
   font-size: 12px;
   padding: 6px 9px;
   border-radius: 8px;
@@ -676,10 +842,101 @@ function hasPassword(ws: Workspace): boolean {
   min-width: 0;
 }
 
+.wd-password-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.wd-input-pwd {
+  padding-right: 30px;
+}
+
+.wd-pwd-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--st-text-soft, #8b93a1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.wd-pwd-toggle:hover {
+  color: var(--st-text, #1f2937);
+  background: var(--st-sunken, rgba(0, 0, 0, 0.06));
+}
+
 .wd-dir-line {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.wd-space {
+  padding: 10px 14px;
+}
+
+.wd-space-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wd-space-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wd-space-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.wd-space-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.wd-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--st-text-soft, #8b93a1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.wd-icon-btn:hover {
+  background: var(--st-sunken, rgba(0, 0, 0, 0.06));
+  color: var(--st-text, #1f2937);
+}
+
+.wd-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--st-row-line, rgba(0, 0, 0, 0.07));
 }
 
 .wd-progress {
@@ -704,15 +961,9 @@ function hasPassword(ws: Workspace): boolean {
   transition: width 0.25s ease;
 }
 
-.wd-progress-foot {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .wd-progress-text {
   flex: none;
-  max-width: 62%;
+  max-width: 55%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -721,24 +972,18 @@ function hasPassword(ws: Workspace): boolean {
   color: var(--st-text-soft, #8b93a1);
 }
 
-.wd-space-foot {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
 .wd-error {
+  margin: 0;
   font-size: 11px;
   color: #e0574a;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 .wd-summary {
-  font-size: 11px;
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
-  padding: 1px 7px;
-  border-radius: 7px;
+  padding: 1px 6px;
+  border-radius: 6px;
   color: var(--st-text-dim, #6b7280);
   background: var(--st-sunken, rgba(0, 0, 0, 0.05));
 }
@@ -773,16 +1018,33 @@ function hasPassword(ws: Workspace): boolean {
   white-space: nowrap;
 }
 
-.wd-force-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .wd-btn-xs {
   font-size: 11px;
   padding: 3px 8px;
   white-space: nowrap;
+}
+
+.wd-btn-primary {
+  background: var(--st-accent, #3b82f6);
+  color: #fff;
+  border-color: transparent;
+}
+
+.wd-btn-primary:hover:not(:disabled) {
+  filter: brightness(0.96);
+  background: var(--st-accent, #3b82f6);
+}
+
+.wd-btn-primary:disabled {
+  color: #e6f0ff;
+  background: #8fb8f5;
+  border-color: transparent;
+}
+
+.wd-force-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .wd-btn-danger {
@@ -810,18 +1072,10 @@ function hasPassword(ws: Workspace): boolean {
   color: var(--st-text, #1f2937);
 }
 
-.wd-test-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  flex-wrap: wrap;
-}
-
 .wd-status {
   font-size: 11px;
   color: #2f9e63;
-  line-height: 1.5;
+  line-height: 1.4;
 }
 
 .wd-status.bad {
@@ -840,6 +1094,16 @@ function hasPassword(ws: Workspace): boolean {
   transition: background 0.18s ease;
 }
 
+.wd-switch-lg {
+  width: 40px;
+  height: 23px;
+}
+
+.wd-switch-sm {
+  width: 28px;
+  height: 16px;
+}
+
 .wd-switch.on {
   background: var(--st-accent, #3b82f6);
 }
@@ -856,15 +1120,51 @@ function hasPassword(ws: Workspace): boolean {
   transition: transform 0.18s ease;
 }
 
+.wd-switch-lg .wd-knob {
+  width: 19px;
+  height: 19px;
+}
+
+.wd-switch-sm .wd-knob {
+  width: 12px;
+  height: 12px;
+}
+
 .wd-switch.on .wd-knob {
   transform: translateX(14px);
 }
 
+.wd-switch-lg.on .wd-knob {
+  transform: translateX(17px);
+}
+
+.wd-switch-sm.on .wd-knob {
+  transform: translateX(12px);
+}
+
+.wd-collapse-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--st-text-soft, #8b93a1);
+  cursor: pointer;
+}
+
+.wd-collapse-head:hover {
+  background: var(--st-sunken, rgba(0, 0, 0, 0.025));
+}
+
 .wd-policy {
-  padding: 12px 14px;
+  padding: 0 14px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+  border-top: 1px solid var(--st-row-line, rgba(0, 0, 0, 0.06));
+  padding-top: 10px;
 }
 
 .wd-policy .wd-desc {
@@ -888,89 +1188,5 @@ function hasPassword(ws: Workspace): boolean {
   to {
     transform: rotate(360deg);
   }
-}
-
-/* 三个分区的子标题与说明 */
-.settings-group-title.wd-subtitle {
-  margin-top: 14px;
-}
-.wd-section-desc {
-  font-size: 11px;
-  line-height: 1.6;
-  color: var(--st-text-dim, #6b7280);
-  margin: 0;
-  padding: 2px 4px 4px;
-}
-
-/* 云端空间发现 / 加入 */
-.wd-cloud {
-  background: var(--st-sunken, rgba(0, 0, 0, 0.03));
-}
-.wd-cloud-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 4px;
-}
-.wd-cloud-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  flex-wrap: wrap;
-}
-.wd-badge.locked {
-  background: rgba(224, 87, 74, 0.14);
-  color: #c0453a;
-}
-.wd-rotate-hint {
-  font-size: 10px;
-  color: #c98a2b;
-}
-.wd-join-form {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  padding: 10px;
-  border-radius: 10px;
-  background: var(--st-panel, rgba(255, 255, 255, 0.66));
-  border: 1px solid var(--st-panel-border, rgba(0, 0, 0, 0.07));
-}
-.wd-join-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--st-text, #1f2937);
-  margin-bottom: 2px;
-}
-.wd-field-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--st-text-dim, #6b7280);
-}
-.wd-hint-text {
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--st-text-soft, #8b93a1);
-  margin: 0;
-}
-.wd-join-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
-}
-.wd-join-actions .wd-btn {
-  flex: 0 0 auto;
-}
-.wd-btn-primary {
-  background: var(--st-accent, #3b82f6);
-  color: #fff;
-  border-color: transparent;
-}
-.wd-btn-primary:disabled {
-  color: #e6f0ff;
-  background: #8fb8f5;
-  border-color: transparent;
 }
 </style>

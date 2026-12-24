@@ -8,6 +8,8 @@ pub mod secrets;
 pub mod skills_sync;
 pub mod tray;
 pub mod webdav;
+pub mod sync_engine;
+pub mod updater;
 pub mod workspace;
 
 use std::collections::HashMap;
@@ -1825,6 +1827,8 @@ static EDGE_TRIGGER_SPAN_PERCENT: Mutex<f64> = Mutex::new(EDGE_TRIGGER_SPAN_DEFA
 
 /// 侧边栏总开关：关掉后贴边条隐藏，热区与快捷键一律失效
 static EDGE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 鼠标移到屏幕边缘是否自动显示：关掉后不显示贴边小白条，仅通过快捷键唤出
+static EDGE_HOVER_SHOW: AtomicBool = AtomicBool::new(true);
 /// 鼠标移开是否自动收起（设置里的「边缘面板自动隐藏」）：关掉后只能再用快捷键收起
 static EDGE_AUTO_HIDE: AtomicBool = AtomicBool::new(true);
 /// 快捷键钉住的展开态：钉住后鼠标移开也不再收起
@@ -1884,6 +1888,7 @@ fn start_edge_hover_tracker(app: AppHandle) {
             let mut current = trigger;
             let mut inside = false;
             let cursor = edge_cursor_location();
+            let hover_show = EDGE_HOVER_SHOW.load(Ordering::Relaxed);
             if EDGE_ENABLED.load(Ordering::Relaxed) && EDGE_VISIBLE.load(Ordering::Relaxed) {
                 current = *EDGE_CURRENT_WIDTH.lock().unwrap_or_else(|e| e.into_inner());
                 let band = *EDGE_TRIGGER_ZONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1891,8 +1896,8 @@ fn start_edge_hover_tracker(app: AppHandle) {
                 if let Some((x, y)) = cursor {
                     let hit = |z: [f64; 4]| z[3] > z[2] && z[1] > z[0]
                         && x >= z[0] && x <= z[1] && y >= z[2] && y <= z[3];
-                    // 触发只认设置的触发带宽；已经展开时，落在面板本身上也算停留
-                    let in_band = hit(band);
+                    // 触发只认设置的触发带宽（仅开启「鼠标移入自动显示」时生效）；已经展开时，落在面板本身上也算停留
+                    let in_band = hover_show && hit(band);
                     let in_body = current > trigger + 0.5 && hit(body);
                     inside = in_band || in_body;
                 }
@@ -1934,7 +1939,13 @@ fn start_edge_hover_tracker(app: AppHandle) {
                 if let Some(win) = app.get_webview_window("edge") {
                     let handle = app.clone();
                     let _ = app.run_on_main_thread(move || {
-                        let _ = apply_edge_layout(&handle, &win, trigger);
+                        if !EDGE_HOVER_SHOW.load(Ordering::Relaxed) {
+                            EDGE_VISIBLE.store(false, Ordering::Relaxed);
+                            EDGE_HOVERED.store(false, Ordering::Relaxed);
+                            let _ = win.hide();
+                        } else {
+                            let _ = apply_edge_layout(&handle, &win, trigger);
+                        }
                     });
                 }
             }
@@ -2312,6 +2323,10 @@ fn init_edge_window(app: AppHandle) -> Result<(), String> {
         if !EDGE_ENABLED.load(Ordering::Relaxed) {
             return;
         }
+        let pinned = EDGE_PINNED.load(Ordering::Relaxed);
+        if !EDGE_HOVER_SHOW.load(Ordering::Relaxed) && !pinned {
+            return;
+        }
         let Some(win) = handle.get_webview_window("edge") else {
             return;
         };
@@ -2319,10 +2334,15 @@ fn init_edge_window(app: AppHandle) -> Result<(), String> {
         if !EDGE_WINDOW_STYLED.swap(true, Ordering::Relaxed) {
             style_edge_window(&win);
         }
-        let _ = apply_edge_layout(&handle, &win, edge_trigger_thickness());
+        let thickness = if pinned {
+            edge_panel_thickness()
+        } else {
+            edge_trigger_thickness()
+        };
+        let _ = apply_edge_layout(&handle, &win, thickness);
         show_edge_preserving_focus(&handle, &win);
         EDGE_VISIBLE.store(true, Ordering::Relaxed);
-        EDGE_HOVERED.store(false, Ordering::Relaxed);
+        EDGE_HOVERED.store(pinned, Ordering::Relaxed);
         start_edge_hover_tracker(handle.clone());
     })
     .map_err(|e| e.to_string())
@@ -2337,6 +2357,7 @@ fn set_edge_prefs(
     trigger_span: f64,
     strip_width: f64,
     enabled: bool,
+    hover_show: bool,
     auto_hide: bool,
 ) -> Result<(), String> {
     let side_id = match side.as_str() {
@@ -2356,6 +2377,7 @@ fn set_edge_prefs(
         *v = strip_width.clamp(3.0, 16.0);
     }
     EDGE_ENABLED.store(enabled, Ordering::Relaxed);
+    EDGE_HOVER_SHOW.store(hover_show, Ordering::Relaxed);
     EDGE_AUTO_HIDE.store(auto_hide, Ordering::Relaxed);
     // 几何变了就强制重排一次
     if let Ok(mut last) = EDGE_LAST_GEOM.lock() {
@@ -2369,6 +2391,13 @@ fn set_edge_prefs(
                 EDGE_VISIBLE.store(false, Ordering::Relaxed);
                 EDGE_HOVERED.store(false, Ordering::Relaxed);
                 EDGE_PINNED.store(false, Ordering::Relaxed);
+                let _ = win.hide();
+                return;
+            }
+            // 关闭鼠标移入显示且当前未被快捷键钉住：直接隐藏窗口，不留小白条
+            if !hover_show && !EDGE_PINNED.load(Ordering::Relaxed) {
+                EDGE_VISIBLE.store(false, Ordering::Relaxed);
+                EDGE_HOVERED.store(false, Ordering::Relaxed);
                 let _ = win.hide();
                 return;
             }
@@ -2394,6 +2423,9 @@ fn set_edge_width(app: AppHandle, width: f64) -> Result<(), String> {
     let clamped = width.clamp(1.0, 1400.0);
     let handle = app.clone();
     app.run_on_main_thread(move || {
+        if !EDGE_VISIBLE.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(win) = handle.get_webview_window("edge") {
             let _ = apply_edge_layout(&handle, &win, clamped);
         }
@@ -2445,12 +2477,18 @@ fn toggle_edge_panel_impl(app: &AppHandle) {
             if !EDGE_WINDOW_STYLED.swap(true, Ordering::Relaxed) {
                 style_edge_window(&win);
             }
-            let width = if pinned { edge_panel_thickness() } else { edge_trigger_thickness() };
-            let _ = apply_edge_layout(&handle, &win, width);
             if pinned {
+                let _ = apply_edge_layout(&handle, &win, edge_panel_thickness());
                 show_edge_preserving_focus(&handle, &win);
                 EDGE_HOVERED.store(true, Ordering::Relaxed);
                 start_edge_hover_tracker(handle.clone());
+            } else if !EDGE_HOVER_SHOW.load(Ordering::Relaxed) {
+                // 关闭了鼠标移入自动显示：收起时直接隐藏窗口，不留小白条
+                EDGE_VISIBLE.store(false, Ordering::Relaxed);
+                EDGE_HOVERED.store(false, Ordering::Relaxed);
+                let _ = win.hide();
+            } else {
+                let _ = apply_edge_layout(&handle, &win, edge_trigger_thickness());
             }
         }
         let _ = handle.emit("maiknote:edge-pinned", pinned);
@@ -2479,7 +2517,12 @@ fn collapse_edge_panel(app: AppHandle) -> Result<(), String> {
     app.run_on_main_thread(move || {
         EDGE_HOVERED.store(false, Ordering::Relaxed);
         if let Some(win) = handle.get_webview_window("edge") {
-            let _ = apply_edge_layout(&handle, &win, edge_trigger_thickness());
+            if !EDGE_HOVER_SHOW.load(Ordering::Relaxed) {
+                EDGE_VISIBLE.store(false, Ordering::Relaxed);
+                let _ = win.hide();
+            } else {
+                let _ = apply_edge_layout(&handle, &win, edge_trigger_thickness());
+            }
         }
         let _ = handle.emit("maiknote:edge-pinned", false);
         let _ = handle.emit_to("edge", "maiknote:edge-hover", false);
@@ -2649,6 +2692,7 @@ pub fn run() {
             if let Err(err) = tray::init(app.handle()) {
                 eprintln!("[tray] 菜单栏图标初始化失败: {err}");
             }
+            crate::sync_engine::start(app.handle().clone());
 
             // 本地联调用：MN_DESKTOP_SELFTEST=<noteId> 时自动弹一张桌面笔记卡片（生产环境不设该变量）
             if let Ok(note_id) = std::env::var("MN_DESKTOP_SELFTEST") {
@@ -2869,6 +2913,18 @@ pub fn run() {
             webdav::webdav_set_space_password,
             webdav::webdav_join_space,
             webdav::webdav_prepare_local_dir,
+            sync_engine::sync_engine_kick,
+            sync_engine::sync_engine_reload,
+            sync_engine::sync_engine_set_active,
+            sync_engine::sync_engine_status,
+            sync_engine::sync_engine_pending_spaces,
+            sync_engine::sync_engine_sync_now,
+            sync_engine::sync_engine_sync_all,
+            sync_engine::sync_engine_force,
+            sync_engine::sync_history_list,
+            sync_engine::sync_history_restore,
+            updater::updater_check,
+            updater::updater_download_and_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

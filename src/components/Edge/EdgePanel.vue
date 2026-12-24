@@ -28,6 +28,8 @@ const DEFAULT_PANEL = 320
 const DEFAULT_SPAN = 33
 
 const side = ref<EdgeSide>('right')
+/** 鼠标移到屏幕边缘是否自动显示（关掉后隐藏小白条，仅快捷键唤出） */
+const hoverShow = ref(true)
 /** 选中文字后自动复制（设置里可关，默认开） */
 const copyOnSelect = ref(true)
 /** 小白条粗细（px，设置里可调） */
@@ -51,6 +53,7 @@ function readPrefsFromStorage() {
     const raw = localStorage.getItem('maiknote-settings')
     if (!raw) return
     const parsed = JSON.parse(raw) as {
+      edgeHoverShow?: boolean
       edgePosition?: EdgeSide
       edgeWidth?: number
       edgeTriggerSpan?: number
@@ -58,6 +61,7 @@ function readPrefsFromStorage() {
       edgeStripColor?: string
       edgeCopyOnSelect?: boolean
     }
+    if (typeof parsed.edgeHoverShow === 'boolean') hoverShow.value = parsed.edgeHoverShow
     if (parsed.edgePosition) side.value = parsed.edgePosition
     if (typeof parsed.edgeWidth === 'number') panelWidth.value = parsed.edgeWidth
     if (typeof parsed.edgeTriggerSpan === 'number') triggerSpan.value = parsed.edgeTriggerSpan
@@ -117,6 +121,11 @@ function collapse(delay = 240) {
     collapseTimer = null
     if (!expanded.value) return
     expanded.value = false
+    if (!hoverShow.value) {
+      currentWidth = stripWidth.value
+      void invoke('collapse_edge_panel').catch(() => {})
+      return
+    }
     animateTo(stripWidth.value)
   }, delay)
 }
@@ -472,6 +481,7 @@ onMounted(async () => {
   // 设置页改了贴边方向 / 尺寸
   unlisteners.push(
     await listen<{
+      hoverShow?: boolean
       side: EdgeSide
       panelWidth: number
       triggerSpan?: number
@@ -483,6 +493,7 @@ onMounted(async () => {
       event => {
         const prefs = event.payload
         if (!prefs) return
+        if (typeof prefs.hoverShow === 'boolean') hoverShow.value = prefs.hoverShow
         if (typeof prefs.copyOnSelect === 'boolean') copyOnSelect.value = prefs.copyOnSelect
         if (prefs.side) side.value = prefs.side
         if (typeof prefs.panelWidth === 'number') panelWidth.value = prefs.panelWidth
@@ -492,16 +503,29 @@ onMounted(async () => {
         if (typeof prefs.stripWidth === 'number') stripW.value = prefs.stripWidth
         if (typeof prefs.stripColor === 'string' && prefs.stripColor) stripColor.value = prefs.stripColor
         syncStripThickness()
-        // 折叠态下厚度变了要按新厚度归位
+        // 折叠态下厚度变了要按新厚度归位（关闭鼠标移入显示时窗口是隐藏的，不需要归位成细条）
         if (!expanded.value) {
           currentWidth = stripWidth.value
-          void applyWidth(stripWidth.value)
+          if (hoverShow.value) void applyWidth(stripWidth.value)
         } else {
           currentWidth = panelWidth.value
           void applyWidth(panelWidth.value)
         }
       },
     ),
+  )
+  // 快捷键解除钉住时，如果关闭了鼠标移入显示，同步把前端展开态复位（避免 autoHide 关闭时残留 expanded=true）
+  unlisteners.push(
+    await listen<boolean>('maiknote:edge-pinned', event => {
+      if (!event.payload && !hoverShow.value) {
+        if (collapseTimer) {
+          clearTimeout(collapseTimer)
+          collapseTimer = null
+        }
+        expanded.value = false
+        currentWidth = stripWidth.value
+      }
+    }),
   )
   // 主线程轮询的光标热区状态：鼠标碰到屏幕上对应边缘就展开，离开就收起
   unlisteners.push(
@@ -516,7 +540,7 @@ onMounted(async () => {
   )
   // 组件重挂载（含热更新）后把窗口宽度归位到折叠态，避免残留展开宽度
   currentWidth = stripWidth.value
-  void applyWidth(stripWidth.value)
+  if (hoverShow.value) void applyWidth(stripWidth.value)
   // 菜单点外面 / Esc 关闭
   window.addEventListener('mouseup', copySelectionOnSelect)
   window.addEventListener('mousedown', onDocumentPointerDown, true)
@@ -552,8 +576,8 @@ onUnmounted(() => {
       '--strip-color': stripColor,
     }"
   >
-    <!-- 折叠态触发条：贴边的一根小白条，长度 = 触发高度，居中 -->
-    <div class="edge-strip" @click="expand">
+    <!-- 折叠态触发条：贴边的一根小白条，长度 = 触发高度，居中（关闭鼠标移入显示时不渲染） -->
+    <div v-if="hoverShow" class="edge-strip" @click="expand">
       <span class="strip-handle" />
     </div>
 
