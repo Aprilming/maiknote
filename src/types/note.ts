@@ -15,6 +15,8 @@ export interface Note {
   color?: string // 文件树里显示的颜色（文字 + 图标）
   trashedAt?: number // Unix timestamp when moved to trash
   fileName?: string // 磁盘文件名（含 .md），默认取标题
+  /** 读取失败的原因（仅运行时状态，不写入 metadata）；有值时暂停保存以免覆盖原文件 */
+  loadError?: string
 }
 
 /**

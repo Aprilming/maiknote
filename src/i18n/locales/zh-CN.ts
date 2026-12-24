@@ -398,6 +398,12 @@ export default {
   'editor.searchNext': '下一个匹配 (Enter)',
   'editor.searchClose': '关闭搜索 (Esc)',
   'editor.noteIndicator': '{index} / {total}',
+  'editor.loadErrorTitle': '笔记读取失败',
+  'editor.loadErrorDesc': '为避免覆盖原文件，已暂停保存。请检查文件权限或同步状态后重试。',
+  'editor.retry': '重试',
+  'editor.saveFailed': '保存失败',
+  'editor.saveRetrying': '保存失败，等待重试',
+  'editor.retrySave': '重试保存',
   'editor.copy': '复制',
   'editor.paste': '粘贴',
 

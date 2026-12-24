@@ -76,6 +76,13 @@ fn normalize_target(path: &Path) -> Option<PathBuf> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = path.to_path_buf();
     loop {
+        // 失效 / 悬空符号链接 canonicalize 会失败，但它仍可能在写文件时把落点带到外面：
+        // 遇到 symlink 无法解析就直接拒绝，而不是把它当成普通不存在的文件名拼回去。
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
         let name = cur.file_name()?.to_os_string();
         if name == ".." || name == "." {
             return None;
@@ -91,6 +98,482 @@ fn normalize_target(path: &Path) -> Option<PathBuf> {
         }
         cur = parent;
     }
+}
+
+/// 校验拼接后的目标路径（含中间路径段）规范化后仍位于工作空间根目录 base 之内。
+/// 中间段或目标本身若是指向工作空间外部的 symlink，规范化结果会落到 base 之外而被拒绝。
+pub(crate) fn ensure_within_base(base: &Path, path: &Path) -> Result<PathBuf, String> {
+    let root = normalize_target(base)
+        .ok_or_else(|| format!("无法解析工作空间根目录: {}", base.display()))?;
+    let target = normalize_target(path)
+        .ok_or_else(|| format!("无法解析路径: {}", path.display()))?;
+    if target == root || target.starts_with(&root) {
+        Ok(target)
+    } else {
+        Err(format!("拒绝访问工作空间之外的路径: {}", path.display()))
+    }
+}
+
+// ============================================================================
+// 实际文件操作的 symlink 竞态收敛：
+// ensure_within_base 只做「操作前」的路径规范化与包含校验；从校验完成到真正
+// open/rename 之间仍可能被替换成 symlink（TOCTOU）。Unix 侧统一用 O_NOFOLLOW
+// 从根目录逐段 openat 目录句柄，再用 *at 系列调用完成读写/改名/删除/复制，
+// 把竞态窗口收敛到单次系统调用级别（跨目录 rename 等标准库不便处理的高层操作
+// 也改用 renameat + 父目录句柄，同样不再重新解析路径中间段）。
+// 非 Unix 平台退化为现有路径操作（路径校验仍由 ensure_within_base 完成）。
+// ============================================================================
+
+#[cfg(unix)]
+mod safe_fs_impl {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Component, Path};
+
+    const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    const READ_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    const WRITE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "路径包含非法字符"))
+    }
+
+    fn openat_io(dirfd: RawFd, name: &OsStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+        let c = c_name(name)?;
+        let fd = unsafe { libc::openat(dirfd, c.as_ptr(), flags, mode as libc::c_uint) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    fn open_root_dir() -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open("/")
+    }
+
+    fn path_components(path: &Path) -> io::Result<Vec<OsString>> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "路径必须是绝对路径"));
+        }
+        let mut out = Vec::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(name) => out.push(name.to_os_string()),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("路径包含非法段: {}", path.display()),
+                    ))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 从父目录句柄打开下一级目录：O_NOFOLLOW 保证不会跟随被替换成 symlink 的目录项。
+    fn open_or_create_dir_at(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+        match openat_io(parent.as_raw_fd(), name, DIR_FLAGS, 0) {
+            Ok(dir) => Ok(dir),
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                let c = c_name(name)?;
+                let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o755) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err);
+                    }
+                }
+                openat_io(parent.as_raw_fd(), name, DIR_FLAGS, 0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open_parent_io(path: &Path, create: bool) -> io::Result<(File, OsString)> {
+        let comps = path_components(path)?;
+        let (name, parent_parts) = comps
+            .split_last()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "路径为空"))?;
+        let mut dir = open_root_dir()?;
+        for part in parent_parts {
+            dir = open_or_create_dir_at(&dir, part, create)?;
+        }
+        Ok((dir, name.clone()))
+    }
+
+    fn open_dir_io(path: &Path, create: bool) -> io::Result<File> {
+        let comps = path_components(path)?;
+        let mut dir = open_root_dir()?;
+        for part in &comps {
+            dir = open_or_create_dir_at(&dir, part, create)?;
+        }
+        Ok(dir)
+    }
+
+    fn list_dir_names_fd(dir: &File) -> Result<Vec<OsString>, String> {
+        let dup_fd = unsafe { libc::dup(dir.as_raw_fd()) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err.to_string());
+        }
+        let mut names = Vec::new();
+        loop {
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(OsString::from_vec(bytes.to_vec()));
+        }
+        unsafe { libc::closedir(dirp) };
+        Ok(names)
+    }
+
+    fn remove_dir_all_at(parent_fd: RawFd, name: &OsStr) -> io::Result<()> {
+        let dir = openat_io(parent_fd, name, DIR_FLAGS, 0)?;
+        for entry in list_dir_names_fd(&dir).map_err(|e| io::Error::new(io::ErrorKind::Other, e))? {
+            let c = c_name(&entry)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(dir.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(err);
+            }
+            let file_type = (st.st_mode as libc::mode_t) & libc::S_IFMT;
+            if file_type == libc::S_IFDIR {
+                remove_dir_all_at(dir.as_raw_fd(), &entry)?;
+            } else {
+                // unlinkat 只删目录项本身：若期间被换成 symlink 也不会删到外部目标
+                let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), 0) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        drop(dir);
+        let c = c_name(name)?;
+        let rc = unsafe { libc::unlinkat(parent_fd, c.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_dir_fds(src_dir: &File, dst_dir: &File) -> Result<(), String> {
+        for name in list_dir_names_fd(src_dir)? {
+            let c = c_name(&name).map_err(|e| e.to_string())?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::fstatat(src_dir.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            let file_type = (st.st_mode as libc::mode_t) & libc::S_IFMT;
+            if file_type == libc::S_IFLNK {
+                // 跳过 symlink，避免跟随到工作空间外读取外部文件
+                continue;
+            }
+            if file_type == libc::S_IFDIR {
+                let src_sub = openat_io(src_dir.as_raw_fd(), &name, DIR_FLAGS, 0)
+                    .map_err(|e| e.to_string())?;
+                let c_dst = c_name(&name).map_err(|e| e.to_string())?;
+                if unsafe { libc::mkdirat(dst_dir.as_raw_fd(), c_dst.as_ptr(), 0o755) } != 0 {
+                    return Err(format!("创建目录失败: {}", io::Error::last_os_error()));
+                }
+                let dst_sub = openat_io(dst_dir.as_raw_fd(), &name, DIR_FLAGS, 0)
+                    .map_err(|e| e.to_string())?;
+                copy_dir_fds(&src_sub, &dst_sub)?;
+            } else if file_type == libc::S_IFREG {
+                let mut src_file = openat_io(src_dir.as_raw_fd(), &name, READ_FLAGS, 0)
+                    .map_err(|e| e.to_string())?;
+                let mut dst_file = openat_io(
+                    dst_dir.as_raw_fd(),
+                    &name,
+                    WRITE_FLAGS | libc::O_EXCL,
+                    0o644,
+                )
+                .map_err(|e| e.to_string())?;
+                io::copy(&mut src_file, &mut dst_file).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_to_string(path: &Path) -> Result<Option<String>, String> {
+        let (parent, name) = match open_parent_io(path, false) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut file = match openat_io(parent.as_raw_fd(), &name, READ_FLAGS, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            return Err(format!("不是普通文件: {}", path.display()));
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content).map_err(|e| e.to_string())?;
+        Ok(Some(content))
+    }
+
+    pub(crate) fn write_file(path: &Path, bytes: &[u8], create_parents: bool) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, create_parents).map_err(|e| e.to_string())?;
+        let mut file = openat_io(
+            parent.as_raw_fd(),
+            &name,
+            WRITE_FLAGS | libc::O_TRUNC,
+            0o644,
+        )
+        .map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn create_dir_all(path: &Path) -> Result<(), String> {
+        open_dir_io(path, true).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn rename(src: &Path, dst: &Path, create_dst_parents: bool) -> Result<(), String> {
+        let (src_parent, src_name) = open_parent_io(src, false).map_err(|e| e.to_string())?;
+        let (dst_parent, dst_name) = open_parent_io(dst, create_dst_parents).map_err(|e| e.to_string())?;
+        let c_src = c_name(&src_name).map_err(|e| e.to_string())?;
+        let c_dst = c_name(&dst_name).map_err(|e| e.to_string())?;
+        let rc = unsafe {
+            libc::renameat(
+                src_parent.as_raw_fd(),
+                c_src.as_ptr(),
+                dst_parent.as_raw_fd(),
+                c_dst.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn remove_file(path: &Path) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, false).map_err(|e| e.to_string())?;
+        let c = c_name(&name).map_err(|e| e.to_string())?;
+        let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), 0) };
+        if rc != 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn remove_dir_all(path: &Path) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, false).map_err(|e| e.to_string())?;
+        remove_dir_all_at(parent.as_raw_fd(), &name).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn copy_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
+        let (src_parent, src_name) = open_parent_io(src, false).map_err(|e| e.to_string())?;
+        let mut src_file = openat_io(src_parent.as_raw_fd(), &src_name, READ_FLAGS, 0)
+            .map_err(|e| e.to_string())?;
+        let src_meta = src_file.metadata().map_err(|e| e.to_string())?;
+        if !src_meta.file_type().is_file() {
+            return Err("只能复制普通文件".to_string());
+        }
+        let (dst_parent, dst_name) = open_parent_io(dst, false).map_err(|e| e.to_string())?;
+        let mut flags = WRITE_FLAGS;
+        if overwrite {
+            flags |= libc::O_TRUNC;
+        } else {
+            flags |= libc::O_EXCL;
+        }
+        let mut dst_file = openat_io(dst_parent.as_raw_fd(), &dst_name, flags, 0o644)
+            .map_err(|e| e.to_string())?;
+        io::copy(&mut src_file, &mut dst_file)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+        let (src_parent, src_name) = open_parent_io(src, false).map_err(|e| e.to_string())?;
+        let src_dir = openat_io(src_parent.as_raw_fd(), &src_name, DIR_FLAGS, 0)
+            .map_err(|e| e.to_string())?;
+        let (dst_parent, dst_name) = open_parent_io(dst, false).map_err(|e| e.to_string())?;
+        let c_dst = c_name(&dst_name).map_err(|e| e.to_string())?;
+        if unsafe { libc::mkdirat(dst_parent.as_raw_fd(), c_dst.as_ptr(), 0o755) } != 0 {
+            return Err(format!("创建目录失败: {}", io::Error::last_os_error()));
+        }
+        let dst_dir = openat_io(dst_parent.as_raw_fd(), &dst_name, DIR_FLAGS, 0)
+            .map_err(|e| e.to_string())?;
+        copy_dir_fds(&src_dir, &dst_dir)
+    }
+
+    pub(crate) fn set_permissions(path: &Path, mode: u32) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, false).map_err(|e| e.to_string())?;
+        let file = openat_io(parent.as_raw_fd(), &name, READ_FLAGS, 0).map_err(|e| e.to_string())?;
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
+        if rc != 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn list_dir_names(path: &Path) -> Result<Vec<OsString>, String> {
+        let (parent, name) = open_parent_io(path, false).map_err(|e| e.to_string())?;
+        let dir = openat_io(parent.as_raw_fd(), &name, DIR_FLAGS, 0).map_err(|e| e.to_string())?;
+        list_dir_names_fd(&dir)
+    }
+
+    pub(crate) fn remove_empty_dir(path: &Path) -> Result<(), String> {
+        let (parent, name) = open_parent_io(path, false).map_err(|e| e.to_string())?;
+        let c = c_name(&name).map_err(|e| e.to_string())?;
+        let rc = unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            Err(io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn exists(path: &Path) -> bool {
+        let Ok((parent, name)) = open_parent_io(path, false) else {
+            return false;
+        };
+        let Ok(c) = c_name(&name) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::fstatat(parent.as_raw_fd(), c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) == 0
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod safe_fs_impl {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::Path;
+
+    pub(crate) fn read_to_string(path: &Path) -> Result<Option<String>, String> {
+        match fs::read_to_string(path) {
+            Ok(content) => Ok(Some(content)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub(crate) fn write_file(path: &Path, bytes: &[u8], create_parents: bool) -> Result<(), String> {
+        if create_parents {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn create_dir_all(path: &Path) -> Result<(), String> {
+        fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn rename(src: &Path, dst: &Path, create_dst_parents: bool) -> Result<(), String> {
+        if create_dst_parents {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::rename(src, dst).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn remove_file(path: &Path) -> Result<(), String> {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn remove_dir_all(path: &Path) -> Result<(), String> {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn copy_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), String> {
+        if !overwrite && dst.exists() {
+            return Err("目标已存在".to_string());
+        }
+        fs::copy(src, dst).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            let file_type = fs::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                copy_dir_recursive(&path, &target)?;
+            } else if file_type.is_file() {
+                fs::copy(&path, &target).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_permissions(_path: &Path, _mode: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub(crate) fn list_dir_names(path: &Path) -> Result<Vec<OsString>, String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())?.flatten() {
+            names.push(entry.file_name());
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn remove_empty_dir(path: &Path) -> Result<(), String> {
+        fs::remove_dir(path).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn exists(path: &Path) -> bool {
+        path.exists()
+    }
+}
+
+pub(crate) mod safe_fs {
+    pub(crate) use super::safe_fs_impl::*;
 }
 
 /// 自定义空间的目录至少要这么深（/Users/<name>/<folder>）：再浅的就是根目录、/Users、家目录，
@@ -377,20 +860,6 @@ fn unique_target(dst: &Path) -> PathBuf {
     dst.to_path_buf()
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {}", e))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {}", e))?.flatten() {
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
-            fs::copy(&path, &target).map_err(|e| format!("复制失败: {}", e))?;
-        }
-    }
-    Ok(())
-}
-
 /// 把一个文件或整个文件夹复制（或移动）到另一个空间，返回落盘后的相对路径
 #[tauri::command]
 pub fn copy_workspace_entry(
@@ -430,27 +899,51 @@ fn copy_entry(
     if !src.exists() {
         return Err("源文件不存在".to_string());
     }
-    fs::create_dir_all(&dst_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
-    let name = src
+    let src_meta = fs::symlink_metadata(&src).map_err(|e| format!("读取源文件失败: {}", e))?;
+    if src_meta.file_type().is_symlink() {
+        return Err("不支持复制符号链接".to_string());
+    }
+    let src_is_dir = src_meta.file_type().is_dir();
+    // 源 / 目标都做规范化与根目录包含校验，同时挡住 symlink 越界与「复制到自身内部」的递归
+    let norm_src_root = normalize_target(src_root)
+        .ok_or_else(|| "无法解析源工作空间根目录".to_string())?;
+    let norm_dst_root = normalize_target(&dst_root)
+        .ok_or_else(|| "无法解析目标工作空间根目录".to_string())?;
+    let norm_src = normalize_target(&src)
+        .ok_or_else(|| "无法解析源路径".to_string())?;
+    let norm_dst_dir = normalize_target(&dst_dir)
+        .ok_or_else(|| "无法解析目标路径".to_string())?;
+    if !norm_src.starts_with(&norm_src_root) {
+        return Err("拒绝访问工作空间之外的源路径".to_string());
+    }
+    if !norm_dst_dir.starts_with(&norm_dst_root) {
+        return Err("拒绝访问工作空间之外的目标路径".to_string());
+    }
+    if norm_dst_dir == norm_src || norm_dst_dir.starts_with(&norm_src) {
+        return Err("不能把目录复制到自身内部".to_string());
+    }
+    safe_fs::create_dir_all(&norm_dst_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    let name = norm_src
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .ok_or_else(|| "源路径没有文件名".to_string())?;
-    let final_path = unique_target(&dst_dir.join(&name));
+    let final_path = unique_target(&norm_dst_dir.join(&name));
 
-    if src.is_dir() {
-        copy_dir_recursive(&src, &final_path)?;
+    if src_is_dir {
+        safe_fs::copy_dir_recursive(&norm_src, &final_path)?;
         if move_it {
-            fs::remove_dir_all(&src).map_err(|e| format!("删除源目录失败: {}", e))?;
+            safe_fs::remove_dir_all(&norm_src).map_err(|e| format!("删除源目录失败: {}", e))?;
         }
     } else {
-        fs::copy(&src, &final_path).map_err(|e| format!("复制失败: {}", e))?;
+        safe_fs::copy_file(&norm_src, &final_path, false).map_err(|e| format!("复制失败: {}", e))?;
         if move_it {
-            fs::remove_file(&src).map_err(|e| format!("删除源文件失败: {}", e))?;
+            safe_fs::remove_file(&norm_src).map_err(|e| format!("删除源文件失败: {}", e))?;
         }
     }
 
     Ok(final_path
-        .strip_prefix(&dst_root)
+        .strip_prefix(&norm_dst_root)
+        .or_else(|_| final_path.strip_prefix(&dst_root))
         .map(to_slash)
         .unwrap_or_else(|_| to_slash(&final_path)))
 }
@@ -533,5 +1026,120 @@ mod tests {
         assert_eq!(validate_workspace_dir(s(&ok)).unwrap(), to_slash(&canonical));
         assert!(!ok.join(".maiknote-write-probe").exists());
         let _ = fs::remove_dir_all(&ok);
+    }
+
+    #[test]
+    fn ensure_within_base_blocks_traversal_and_symlink_escape() {
+        let base = tmp("boundary_base");
+        let outside = tmp("boundary_outside");
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+
+        // 正常路径与尚不存在的新文件都允许
+        assert!(ensure_within_base(&base, &base.join("sub/note.md")).is_ok());
+        assert!(ensure_within_base(&base, &base.join("new/deep/note.md")).is_ok());
+        // `..` 与越界路径被拒绝
+        assert!(ensure_within_base(&base, &base.join("../escape.md")).is_err());
+        assert!(ensure_within_base(&base, &outside.join("secret.md")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 指向外部的文件 / 目录 / 悬空链接都不能通过
+            symlink(outside.join("secret.md"), base.join("link.md")).unwrap();
+            symlink(&outside, base.join("linkdir")).unwrap();
+            symlink(outside.join("not_exist.md"), base.join("broken.md")).unwrap();
+            assert!(ensure_within_base(&base, &base.join("link.md")).is_err());
+            assert!(ensure_within_base(&base, &base.join("linkdir/secret.md")).is_err());
+            assert!(ensure_within_base(&base, &base.join("linkdir/new.md")).is_err());
+            assert!(ensure_within_base(&base, &base.join("broken.md")).is_err());
+            // 指向工作空间内部的 symlink 规范化后仍在根内，允许访问
+            symlink(base.join("sub"), base.join("inner_link")).unwrap();
+            assert!(ensure_within_base(&base, &base.join("inner_link/note.md")).is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn safe_fs_rejects_symlink_even_without_path_precheck() {
+        let base = fs::canonicalize(tmp("safe_fs_base")).unwrap();
+        let outside = fs::canonicalize(tmp("safe_fs_outside")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+
+        // 正常读写 / 改名 / 权限调整
+        let note = base.join("sub/note.md");
+        safe_fs::write_file(&note, b"hello", true).unwrap();
+        assert_eq!(safe_fs::read_to_string(&note).unwrap().as_deref(), Some("hello"));
+        let moved = base.join("sub/moved.md");
+        safe_fs::rename(&note, &moved, true).unwrap();
+        assert!(!note.exists());
+        assert_eq!(safe_fs::read_to_string(&moved).unwrap().as_deref(), Some("hello"));
+        safe_fs::set_permissions(&moved, 0o644).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("secret.md"), base.join("link.md")).unwrap();
+            symlink(&outside, base.join("linkdir")).unwrap();
+            symlink(outside.join("created_via_broken.md"), base.join("broken.md")).unwrap();
+
+            // 即使绕过 ensure_within_base，safe_fs 本身也不跟随 symlink
+            assert!(safe_fs::read_to_string(&base.join("link.md")).is_err());
+            assert!(safe_fs::read_to_string(&base.join("linkdir/secret.md")).is_err());
+            assert!(safe_fs::write_file(&base.join("link.md"), b"pwn", false).is_err());
+            assert_eq!(fs::read_to_string(outside.join("secret.md")).unwrap(), "secret");
+            assert!(safe_fs::write_file(&base.join("broken.md"), b"pwn", false).is_err());
+            assert!(!outside.join("created_via_broken.md").exists());
+            assert!(safe_fs::write_file(&base.join("linkdir/new.md"), b"pwn", true).is_err());
+            assert!(!outside.join("new.md").exists());
+            assert!(safe_fs::copy_file(&base.join("link.md"), &base.join("copy.md"), false).is_err());
+            assert!(!base.join("copy.md").exists());
+            assert!(safe_fs::copy_dir_recursive(&base.join("linkdir"), &base.join("copy_dir")).is_err());
+            assert!(safe_fs::rename(&moved, &base.join("linkdir/moved.md"), true).is_err());
+            assert!(!outside.join("moved.md").exists());
+            assert!(safe_fs::remove_dir_all(&base.join("linkdir")).is_err());
+            assert!(outside.join("secret.md").exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn copy_dir_rejects_self_recursion_and_skips_symlinks() {
+        let root = tmp("copy_recursion");
+        let outside = tmp("copy_outside");
+        fs::create_dir_all(root.join("folder/sub")).unwrap();
+        fs::write(root.join("folder/sub/inner.md"), "# inner\n").unwrap();
+        fs::write(outside.join("secret.md"), "top secret").unwrap();
+
+        // 复制到自身 / 自身内部都必须在创建目标目录前拒绝
+        let err = copy_entry(&root, "folder", &root, "folder", false).unwrap_err();
+        assert!(err.contains("自身"), "unexpected: {}", err);
+        let err = copy_entry(&root, "folder", &root, "folder/sub", false).unwrap_err();
+        assert!(err.contains("自身"), "unexpected: {}", err);
+        assert!(!root.join("folder/folder").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // 目录里的 symlink（文件与目录）应被跳过，不能把外部内容带进目标
+            symlink(outside.join("secret.md"), root.join("folder/leak.md")).unwrap();
+            symlink(&outside, root.join("folder/leakdir")).unwrap();
+            let copied = copy_entry(&root, "folder", &root, "out", false).unwrap();
+            assert_eq!(copied, "out/folder");
+            assert!(root.join("out/folder/sub/inner.md").exists());
+            assert!(!root.join("out/folder/leak.md").exists());
+            assert!(!root.join("out/folder/leakdir").exists());
+
+            // 顶层源就是 symlink 时直接拒绝
+            let err = copy_entry(&root, "folder/leak.md", &root, "out2", false).unwrap_err();
+            assert!(err.contains("符号链接"), "unexpected: {}", err);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

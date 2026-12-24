@@ -41,6 +41,10 @@ export function useAutoSave(
     await debouncedSave()
   }
 
+  function clearSaveError() {
+    saveError.value = null
+  }
+
   // Cleanup
   onUnmounted(() => {
     // Save on unmount
@@ -51,5 +55,6 @@ export function useAutoSave(
     isSaving,
     saveError,
     forceSave,
+    clearSaveError,
   }
 }

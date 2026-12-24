@@ -14,7 +14,7 @@ pub mod workspace;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -635,69 +635,67 @@ async fn get_icloud_path() -> Result<String, String> {
 async fn read_metadata(app: AppHandle, base_path: String) -> Result<String, String> {
     // 读命令同样要过路径闸：否则渲染进程换个 base_path 就能读工作空间外的 metadata.json
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(base).join("metadata.json");
+    let path = checked_workspace_file(&base, "metadata.json")?;
 
-    if !path.exists() {
+    match workspace::safe_fs::read_to_string(&path)? {
+        Some(content) => Ok(content),
         // Return empty metadata if file doesn't exist
-        return Ok(r#"{"version":1,"notes":[]}"#.to_string());
+        None => Ok(r#"{"version":1,"notes":[]}"#.to_string()),
     }
-
-    fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 /// Write metadata.json file
 #[tauri::command]
 async fn write_metadata(app: AppHandle, base_path: String, content: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(&base).join("metadata.json");
+    let path = checked_workspace_file(&base, "metadata.json")?;
     // 覆盖前先留一份上一版索引：万一写进去的是空表或坏数据，还能从这里捞回来
-    if path.exists() {
-        let backup = PathBuf::from(&base).join("metadata.bak.json");
-        let _ = fs::copy(&path, &backup);
+    if workspace::safe_fs::exists(&path) {
+        if let Ok(backup) = checked_workspace_file(&base, "metadata.bak.json") {
+            let _ = workspace::safe_fs::copy_file(&path, &backup, true);
+        }
     }
-    fs::write(path, content).map_err(|e| e.to_string())
+    workspace::safe_fs::write_file(&path, content.as_bytes(), false)
 }
 
 /// Read directories.json file
 #[tauri::command]
 async fn read_directories(app: AppHandle, base_path: String) -> Result<String, String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(base).join("directories.json");
+    let path = checked_workspace_file(&base, "directories.json")?;
 
-    if !path.exists() {
-        return Ok(r#"{"version":1,"directories":[]}"#.to_string());
+    match workspace::safe_fs::read_to_string(&path)? {
+        Some(content) => Ok(content),
+        None => Ok(r#"{"version":1,"directories":[]}"#.to_string()),
     }
-
-    fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 /// Write directories.json file
 #[tauri::command]
 async fn write_directories(app: AppHandle, base_path: String, content: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(&base).join("directories.json");
-    fs::write(path, content).map_err(|e| e.to_string())
+    let path = checked_workspace_file(&base, "directories.json")?;
+    workspace::safe_fs::write_file(&path, content.as_bytes(), false)
 }
 
 /// Read assistants.json file
 #[tauri::command]
 async fn read_assistants(app: AppHandle, base_path: String) -> Result<String, String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(base).join("assistants.json");
+    let path = checked_workspace_file(&base, "assistants.json")?;
 
-    if !path.exists() {
-        return Ok(r#"{"version":1,"assistants":[]}"#.to_string());
+    match workspace::safe_fs::read_to_string(&path)? {
+        Some(content) => Ok(content),
+        None => Ok(r#"{"version":1,"assistants":[]}"#.to_string()),
     }
-
-    fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 /// Write assistants.json file
 #[tauri::command]
 async fn write_assistants(app: AppHandle, base_path: String, content: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(&base).join("assistants.json");
-    fs::write(path, content).map_err(|e| e.to_string())
+    let path = checked_workspace_file(&base, "assistants.json")?;
+    workspace::safe_fs::write_file(&path, content.as_bytes(), false)
 }
 
 /// 文件名清洗：去掉路径分隔符与非法字符，截断长度，空则回落「未命名」
@@ -753,17 +751,32 @@ fn note_path(base_path: &str, dir: Option<&str>, file_name: &str) -> PathBuf {
     path.join(resolve_file_name(file_name))
 }
 
+/// 工作空间根目录下的固定索引文件：规范化后必须仍在根目录内
+fn checked_workspace_file(base_path: &str, name: &str) -> Result<PathBuf, String> {
+    workspace::ensure_within_base(Path::new(base_path), &Path::new(base_path).join(name))
+}
+
+/// 拼接后的笔记路径再走一遍边界校验：拦截 `..` 与指向工作空间外部的 symlink
+fn checked_note_path(base_path: &str, dir: Option<&str>, file_name: &str) -> Result<PathBuf, String> {
+    workspace::ensure_within_base(
+        Path::new(base_path),
+        &note_path(base_path, dir, file_name),
+    )
+}
+
+/// 读取笔记文件：仅 NotFound 视为空内容，其余 I/O / 权限异常原样上抛
+fn read_note_file(path: &Path) -> Result<String, String> {
+    Ok(workspace::safe_fs::read_to_string(path)?.unwrap_or_default())
+}
+
 /// Read a single note file
 #[tauri::command]
 async fn read_note(app: AppHandle, base_path: String, dir: Option<String>, file_name: String) -> Result<String, String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = note_path(&base, dir.as_deref(), &file_name);
-
-    if !path.exists() {
-        return Ok(String::new());
-    }
-
-    fs::read_to_string(path).map_err(|e| e.to_string())
+    let path = checked_note_path(&base, dir.as_deref(), &file_name)?;
+    // 只有「文件不存在」才当空内容；权限 / 同步占位 / I/O 异常必须往上抛，
+    // 否则前端会把读取失败当成空笔记再写回去，覆盖原文件。
+    read_note_file(&path)
 }
 
 /// Write a single note file（目录 / 文件名都走真实名字）
@@ -776,11 +789,8 @@ async fn write_note(
     content: String,
 ) -> Result<(), String> {
     let base_path = workspace_base(&app, &base_path)?;
-    let path = note_path(&base_path, dir.as_deref(), &file_name);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, content).map_err(|e| e.to_string())
+    let path = checked_note_path(&base_path, dir.as_deref(), &file_name)?;
+    workspace::safe_fs::write_file(&path, content.as_bytes(), true)
 }
 
 /// 把文件移动到系统废纸篓（~/.Trash），失败时回退为直接删除。
@@ -789,6 +799,9 @@ fn move_to_trash(path: &std::path::Path) -> Result<String, String> {
     let home = std::env::var("HOME").map_err(|e| format!("读取 HOME 失败: {e}"))?;
     let trash_dir = PathBuf::from(home).join(".Trash");
     fs::create_dir_all(&trash_dir).map_err(|e| format!("创建废纸篓目录失败: {e}"))?;
+    let trash_dir = trash_dir
+        .canonicalize()
+        .map_err(|e| format!("解析废纸篓目录失败: {e}"))?;
 
     let file_name = path
         .file_name()
@@ -796,7 +809,7 @@ fn move_to_trash(path: &std::path::Path) -> Result<String, String> {
         .ok_or_else(|| "无法解析文件名".to_string())?;
 
     let mut target = trash_dir.join(file_name);
-    if target.exists() {
+    if workspace::safe_fs::exists(&target) {
         // 同名文件已存在：加时间戳后缀，避免覆盖废纸篓里的旧文件
         let stem = path
             .file_stem()
@@ -815,11 +828,11 @@ fn move_to_trash(path: &std::path::Path) -> Result<String, String> {
         target = trash_dir.join(format!("{stem} {stamp}.{ext}"));
     }
 
-    match fs::rename(path, &target) {
+    match workspace::safe_fs::rename(path, &target, false) {
         Ok(()) => Ok(target.to_string_lossy().to_string()),
         Err(rename_err) => {
             // 跨卷或废纸篓不可写时回退：直接删除，删除失败则如实报错
-            fs::remove_file(path)
+            workspace::safe_fs::remove_file(path)
                 .map_err(|e| format!("移入废纸篓失败({rename_err})，删除也失败: {e}"))?;
             Ok(String::new())
         }
@@ -830,9 +843,9 @@ fn move_to_trash(path: &std::path::Path) -> Result<String, String> {
 #[tauri::command]
 async fn delete_note(app: AppHandle, base_path: String, dir: Option<String>, file_name: String) -> Result<String, String> {
     let base_path = workspace_base(&app, &base_path)?;
-    let path = note_path(&base_path, dir.as_deref(), &file_name);
+    let path = checked_note_path(&base_path, dir.as_deref(), &file_name)?;
 
-    if !path.exists() {
+    if !workspace::safe_fs::exists(&path) {
         return Ok(String::new());
     }
 
@@ -844,7 +857,7 @@ async fn delete_note(app: AppHandle, base_path: String, dir: Option<String>, fil
 async fn trash_file(app: AppHandle, path: String) -> Result<String, String> {
     // 路径来自前端（磁盘残留扫描结果），一样要落在工作空间之内才允许删
     let p = workspace::ensure_path_allowed(&app, &PathBuf::from(&path))?;
-    if !p.exists() {
+    if !workspace::safe_fs::exists(&p) {
         return Ok(String::new());
     }
     move_to_trash(&p)
@@ -870,21 +883,30 @@ fn collect_note_files(
     out: &mut Vec<NoteFileEntry>,
     depth: u8,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
+    // 用不跟随 symlink 的目录枚举 + lstat，避免目录项在校验后被替换成 symlink 越界
+    let names = match workspace::safe_fs::list_dir_names(dir) {
+        Ok(names) => names,
         Err(_) => return,
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = match entry.file_name().into_string() {
+    for name_os in names {
+        let name = match name_os.into_string() {
             Ok(n) => n,
             Err(_) => continue,
         };
         if name.starts_with('.') {
             continue;
         }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir {
+        let path = dir.join(&name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            // symlink 可能指向工作空间之外，扫描时直接跳过
+            continue;
+        }
+        if file_type.is_dir() {
             // 图片目录不算笔记目录
             if name == "images" || depth >= 8 {
                 continue;
@@ -899,11 +921,10 @@ fn collect_note_files(
         if !name.ends_with(".md") {
             continue;
         }
-        let meta = entry.metadata().ok();
-        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let size = meta.len();
         let modified = meta
-            .as_ref()
-            .and_then(|m| m.modified().ok())
+            .modified()
+            .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as u64);
         out.push(NoteFileEntry {
@@ -934,8 +955,8 @@ async fn list_note_files(app: AppHandle, base_path: String) -> Result<Vec<NoteFi
 async fn create_directory_folder(app: AppHandle, base_path: String, dir: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
     let safe_dir = sanitize_rel_dir(&dir).ok_or_else(|| "非法目录路径".to_string())?;
-    let path = PathBuf::from(base).join(safe_dir);
-    fs::create_dir_all(&path).map_err(|e| e.to_string())
+    let path = workspace::ensure_within_base(Path::new(&base), &Path::new(&base).join(safe_dir))?;
+    workspace::safe_fs::create_dir_all(&path)
 }
 
 /// Rename / move a directory folder（新旧都用相对路径）
@@ -944,15 +965,15 @@ async fn rename_directory_folder(app: AppHandle, base_path: String, old_dir: Str
     let root = PathBuf::from(workspace_base(&app, &base_path)?);
     let safe_old = sanitize_rel_dir(&old_dir).ok_or_else(|| "非法目录路径".to_string())?;
     let safe_new = sanitize_rel_dir(&new_dir).ok_or_else(|| "非法目录路径".to_string())?;
-    let old_path = root.join(safe_old);
-    let new_path = root.join(safe_new);
-    if old_path == new_path || !old_path.exists() {
+    let old_path = workspace::ensure_within_base(&root, &root.join(safe_old))?;
+    let new_path = workspace::ensure_within_base(&root, &root.join(safe_new))?;
+    if old_path == new_path || !workspace::safe_fs::exists(&old_path) {
         return Ok(());
     }
     if let Some(parent) = new_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        workspace::ensure_within_base(&root, parent)?;
     }
-    fs::rename(&old_path, &new_path).map_err(|e| e.to_string())
+    workspace::safe_fs::rename(&old_path, &new_path, true)
 }
 
 /// Delete a directory folder：.md 与子目录都上抬一级到父目录，然后删掉空文件夹
@@ -960,47 +981,44 @@ async fn rename_directory_folder(app: AppHandle, base_path: String, old_dir: Str
 async fn delete_directory_folder(app: AppHandle, base_path: String, dir: String, parent_dir: Option<String>) -> Result<(), String> {
     let root = PathBuf::from(workspace_base(&app, &base_path)?);
     let safe_dir = sanitize_rel_dir(&dir).ok_or_else(|| "非法目录路径".to_string())?;
-    let dir_path = root.join(safe_dir);
-    if !dir_path.exists() {
+    let dir_path = workspace::ensure_within_base(&root, &root.join(safe_dir))?;
+    if !workspace::safe_fs::exists(&dir_path) {
         return Ok(());
     }
     let dest_dir = match parent_dir.as_deref().and_then(sanitize_rel_dir) {
-        Some(p) => root.join(p),
+        Some(p) => workspace::ensure_within_base(&root, &root.join(p))?,
         None => root.clone(),
     };
-    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    workspace::safe_fs::create_dir_all(&dest_dir)?;
 
-    if let Ok(entries) = fs::read_dir(&dir_path) {
-        for entry in entries.flatten() {
-            let file_path = entry.path();
-            let name = entry.file_name();
-            let mut dest = dest_dir.join(&name);
-            // 同名冲突时加序号，绝不覆盖父目录里已有的笔记
-            if dest.exists() {
-                let stem = file_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("未命名")
-                    .to_string();
-                let ext = file_path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| format!(".{}", s))
-                    .unwrap_or_default();
-                let mut i = 2;
-                loop {
-                    dest = dest_dir.join(format!("{} {}{}", stem, i, ext));
-                    if !dest.exists() {
-                        break;
-                    }
-                    i += 1;
+    for name in workspace::safe_fs::list_dir_names(&dir_path)? {
+        let file_path = dir_path.join(&name);
+        let mut dest = dest_dir.join(&name);
+        // 同名冲突时加序号，绝不覆盖父目录里已有的笔记
+        if workspace::safe_fs::exists(&dest) {
+            let stem = file_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名")
+                .to_string();
+            let ext = file_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| format!(".{}", s))
+                .unwrap_or_default();
+            let mut i = 2;
+            loop {
+                dest = dest_dir.join(format!("{} {}{}", stem, i, ext));
+                if !workspace::safe_fs::exists(&dest) {
+                    break;
                 }
+                i += 1;
             }
-            let _ = fs::rename(&file_path, &dest);
         }
+        let _ = workspace::safe_fs::rename(&file_path, &dest, false);
     }
 
-    fs::remove_dir_all(&dir_path).map_err(|e| e.to_string())
+    workspace::safe_fs::remove_dir_all(&dir_path)
 }
 
 /// Move / rename a note file（目录与文件名都用真实名字）
@@ -1014,24 +1032,22 @@ async fn move_note_file(
     new_file_name: Option<String>,
 ) -> Result<(), String> {
     let base_path = workspace_base(&app, &base_path)?;
-    let src = note_path(&base_path, from_dir.as_deref(), &file_name);
+    let root = Path::new(&base_path);
+    let src = checked_note_path(&base_path, from_dir.as_deref(), &file_name)?;
     let target_name = new_file_name.as_deref().unwrap_or(&file_name);
-    let dest = note_path(&base_path, to_dir.as_deref(), target_name);
+    let dest = checked_note_path(&base_path, to_dir.as_deref(), target_name)?;
 
     if src == dest {
         return Ok(());
     }
-    if !src.exists() {
+    if !workspace::safe_fs::exists(&src) {
         // 源不存在就什么都不做；内容会在下次保存时写到目标位置
         return Ok(());
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
     // 目标已存在（同名笔记）时不覆盖，加序号
     let mut final_dest = dest.clone();
-    if final_dest.exists() {
+    if workspace::safe_fs::exists(&final_dest) {
         let stem = dest
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1040,7 +1056,8 @@ async fn move_note_file(
         let mut i = 2;
         loop {
             let candidate = dest.with_file_name(format!("{} {}.md", stem, i));
-            if !candidate.exists() {
+            let candidate = workspace::ensure_within_base(root, &candidate)?;
+            if !workspace::safe_fs::exists(&candidate) {
                 final_dest = candidate;
                 break;
             }
@@ -1048,7 +1065,7 @@ async fn move_note_file(
         }
     }
 
-    fs::rename(&src, &final_dest).map_err(|e| e.to_string())
+    workspace::safe_fs::rename(&src, &final_dest, true)
 }
 
 /// 迁移：把老布局（note_<id>.md、以目录 id 命名的扁平文件夹）改造成真实名字布局
@@ -1084,25 +1101,28 @@ async fn migrate_note_layout(app: AppHandle, base_path: String, moves: Vec<Layou
             continue;
         }
         let old_name = format!("note_{}.md", m.id);
-        let candidates = [
+        let raw_candidates = [
             match m.from_dir.as_deref().and_then(sanitize_rel_dir) {
                 Some(d) => root.join(d).join(&old_name),
                 None => root.join(&old_name),
             },
             root.join(&old_name),
         ];
-        let src = candidates.iter().find(|p| p.exists()).cloned();
+        // 候选路径也必须先过边界校验：老目录里可能有指向外部的 symlink
+        let src = raw_candidates
+            .iter()
+            .filter_map(|p| workspace::ensure_within_base(&root, p).ok())
+            .find(|p| workspace::safe_fs::exists(p));
         let Some(src) = src else { continue };
 
-        let dest = note_path(&base_path, m.to_dir.as_deref(), &m.to_file_name);
+        let Ok(dest) = checked_note_path(&base_path, m.to_dir.as_deref(), &m.to_file_name) else {
+            continue;
+        };
         if src == dest {
             continue;
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let mut final_dest = dest.clone();
-        if final_dest.exists() {
+        if workspace::safe_fs::exists(&final_dest) {
             let stem = dest
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1111,38 +1131,33 @@ async fn migrate_note_layout(app: AppHandle, base_path: String, moves: Vec<Layou
             let mut i = 2;
             loop {
                 let candidate = dest.with_file_name(format!("{} {}.md", stem, i));
-                if !candidate.exists() {
+                let Ok(candidate) = workspace::ensure_within_base(&root, &candidate) else {
+                    break;
+                };
+                if !workspace::safe_fs::exists(&candidate) {
                     final_dest = candidate;
                     break;
                 }
                 i += 1;
             }
         }
-        // 目标是 base 下的相对路径拼出来的，再兜一道：绝不 rename 到 root 之外
-        if !final_dest.starts_with(&root) || !src.starts_with(&root) {
-            continue;
-        }
-        if fs::rename(&src, &final_dest).is_ok() {
+        if workspace::safe_fs::rename(&src, &final_dest, true).is_ok() {
             migrated += 1;
         }
     }
 
-    // 清理搬空的、以目录 id 命名的老文件夹
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
+    // 清理搬空的、以目录 id 命名的老文件夹（list_dir_names 不跟随 symlink）
+    if let Ok(names) = workspace::safe_fs::list_dir_names(&root) {
+        for name in names {
             if name == "images" {
                 continue;
             }
-            let empty = fs::read_dir(&path)
-                .map(|mut it| it.next().is_none())
+            let path = root.join(&name);
+            let is_empty_dir = workspace::safe_fs::list_dir_names(&path)
+                .map(|entries| entries.is_empty())
                 .unwrap_or(false);
-            if empty {
-                let _ = fs::remove_dir(&path);
+            if is_empty_dir {
+                let _ = workspace::safe_fs::remove_empty_dir(&path);
             }
         }
     }
@@ -1154,20 +1169,10 @@ async fn migrate_note_layout(app: AppHandle, base_path: String, moves: Vec<Layou
 #[tauri::command]
 async fn set_note_readonly(app: AppHandle, base_path: String, dir: Option<String>, file_name: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = note_path(&base, dir.as_deref(), &file_name);
+    let path = checked_note_path(&base, dir.as_deref(), &file_name)?;
 
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
-            perms.set_mode(0o444);
-            fs::set_permissions(&path, perms).map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &path;
-        }
+    if workspace::safe_fs::exists(&path) {
+        workspace::safe_fs::set_permissions(&path, 0o444)?;
     }
 
     Ok(())
@@ -1177,20 +1182,10 @@ async fn set_note_readonly(app: AppHandle, base_path: String, dir: Option<String
 #[tauri::command]
 async fn set_note_readwrite(app: AppHandle, base_path: String, dir: Option<String>, file_name: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = note_path(&base, dir.as_deref(), &file_name);
+    let path = checked_note_path(&base, dir.as_deref(), &file_name)?;
 
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&path).map_err(|e| e.to_string())?.permissions();
-            perms.set_mode(0o644);
-            fs::set_permissions(&path, perms).map_err(|e| e.to_string())?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &path;
-        }
+    if workspace::safe_fs::exists(&path) {
+        workspace::safe_fs::set_permissions(&path, 0o644)?;
     }
 
     Ok(())
@@ -1200,8 +1195,8 @@ async fn set_note_readwrite(app: AppHandle, base_path: String, dir: Option<Strin
 #[tauri::command]
 async fn ensure_images_folder(app: AppHandle, base_path: String) -> Result<String, String> {
     let base = workspace_base(&app, &base_path)?;
-    let path = PathBuf::from(&base).join("images");
-    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let path = workspace::ensure_within_base(Path::new(&base), &Path::new(&base).join("images"))?;
+    workspace::safe_fs::create_dir_all(&path)?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1213,8 +1208,8 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 async fn save_image(app: AppHandle, base_path: String, image_data: String, filename: String) -> Result<String, String> {
     let base = workspace_base(&app, &base_path)?;
     // Ensure images folder exists
-    let images_path = PathBuf::from(&base).join("images");
-    fs::create_dir_all(&images_path).map_err(|e| e.to_string())?;
+    let images_path = workspace::ensure_within_base(Path::new(&base), &Path::new(&base).join("images"))?;
+    workspace::safe_fs::create_dir_all(&images_path)?;
 
     // Decode base64 image data
     let data_parts: Vec<&str> = image_data.split(',').collect();
@@ -1244,8 +1239,8 @@ async fn save_image(app: AppHandle, base_path: String, image_data: String, filen
     let safe_name = sanitize_file_name(&filename);
 
     // Write the file
-    let file_path = images_path.join(&safe_name);
-    fs::write(&file_path, &image_bytes).map_err(|e| e.to_string())?;
+    let file_path = workspace::ensure_within_base(Path::new(&base), &images_path.join(&safe_name))?;
+    workspace::safe_fs::write_file(&file_path, &image_bytes, false)?;
 
     // Return relative path
     Ok(format!("images/{}", safe_name))
@@ -2972,6 +2967,62 @@ mod edge_layout_tests {
     #[test]
     fn thickness_is_clamped_to_at_least_one_pixel() {
         assert_eq!(edge_rect(0, WORK, 0), (1919, 25, 1, 1055));
+    }
+}
+
+#[cfg(test)]
+mod path_boundary_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("maiknote_lib_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checked_paths_stay_within_workspace_and_reject_symlink_escape() {
+        let base = tmp("boundary_base");
+        let outside = tmp("boundary_outside");
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        let base_s = base.to_string_lossy().to_string();
+
+        let ok = checked_note_path(&base_s, Some("sub"), "note.md").unwrap();
+        assert!(ok.starts_with(fs::canonicalize(&base).unwrap()));
+        assert!(checked_note_path(&base_s, None, "new.md").is_ok());
+        assert!(checked_workspace_file(&base_s, "metadata.json").is_ok());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.join("secret.md"), base.join("link.md")).unwrap();
+            symlink(&outside, base.join("linkdir")).unwrap();
+            symlink(outside.join("missing.md"), base.join("broken.md")).unwrap();
+            symlink(outside.join("secret.md"), base.join("metadata.json")).unwrap();
+
+            assert!(checked_note_path(&base_s, None, "link.md").is_err());
+            assert!(checked_note_path(&base_s, Some("linkdir"), "x.md").is_err());
+            assert!(checked_note_path(&base_s, Some("linkdir/deep"), "x.md").is_err());
+            assert!(checked_note_path(&base_s, None, "broken.md").is_err());
+            assert!(checked_workspace_file(&base_s, "metadata.json").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn read_note_file_only_treats_not_found_as_empty() {
+        let dir = fs::canonicalize(tmp("read_note")).unwrap();
+        fs::write(dir.join("a.md"), "# hi\n").unwrap();
+        assert_eq!(read_note_file(&dir.join("a.md")).unwrap(), "# hi\n");
+        assert_eq!(read_note_file(&dir.join("missing.md")).unwrap(), "");
+        // 目录不是 NotFound：必须作为真实读取异常返回 Err
+        assert!(read_note_file(Path::new(&dir)).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

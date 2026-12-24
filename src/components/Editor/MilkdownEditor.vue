@@ -431,6 +431,15 @@ watch(
   }
 )
 
+// 重试读取成功：强制同步 store 恢复后的正文并重建编辑器，避免残留空串写回原文件
+watch(
+  () => noteStore.noteReloadToken,
+  () => {
+    localContent.value = currentNote.value?.content ?? ''
+    editorResetKey.value++
+  }
+)
+
 
 // 导航方向由 store 统一维护（noteStore.navDirection），模板直接绑定，用于滑动过渡动画
 // 追踪目录切换，用于决定垂直滑动方向
@@ -497,7 +506,7 @@ watch(isSourceMode, (newVal, oldVal) => {
 
 
 // auto-save
-const { isSaving } = useAutoSave(
+const { isSaving, saveError: autoSaveError, clearSaveError } = useAutoSave(
   () => currentNote.value?.id || null,
   () => localContent.value,
   // 只负责把 noteStore 里挂起的改动立刻落盘：
@@ -505,9 +514,47 @@ const { isSaving } = useAutoSave(
   // 会和它自己的定时器并发写同一个文件
   async () => {
     await noteStore.flushPendingSave()
+    // flushPendingSave 内部已把失败改动重新排队，这里把失败原因同步给 useAutoSave
+    if (noteStore.saveError) throw new Error(noteStore.saveError)
   },
   settingStore.settings.autoSaveInterval
 )
+
+const saveErrorMessage = computed(() => noteStore.saveError || autoSaveError.value?.message || null)
+const retryingSave = ref(false)
+
+// 后台自动重试成功后，store 的错误态清空，同步清掉 useAutoSave 上次抛出的错误
+watch(
+  () => [noteStore.saveError, noteStore.saveRetryPending] as const,
+  ([err, pending]) => {
+    if (!err && !pending) clearSaveError()
+  }
+)
+
+async function handleRetrySave() {
+  if (retryingSave.value) return
+  retryingSave.value = true
+  try {
+    await noteStore.retryPendingSave()
+    if (!noteStore.saveError) clearSaveError()
+  } finally {
+    retryingSave.value = false
+  }
+}
+
+const isLoadFailed = computed(() => !!currentNote.value?.loadError)
+const retryingLoad = ref(false)
+
+async function handleRetryLoad() {
+  const id = currentNote.value?.id
+  if (!id || retryingLoad.value) return
+  retryingLoad.value = true
+  try {
+    await noteStore.retryLoadNote(id)
+  } finally {
+    retryingLoad.value = false
+  }
+}
 
 // 追踪手势状态
 let gestureFired = false
@@ -787,16 +834,17 @@ function handleSearchKeydown(e: KeyboardEvent) {
 }
 
 function handleEditorUpdate(md: string) {
+  // 读取失败的笔记处于只读错误态，禁止编辑器把内容写回 store
+  if (!currentNote.value || currentNote.value.loadError) return
   localContent.value = md
-  if (currentNote.value) {
-    noteStore.updateNote(currentNote.value.id, { content: md })
-    // 内容一变，反链和 [[ ]] 指向可能就变了，防抖重算
-    linkStore.refreshSoon()
-  }
+  noteStore.updateNote(currentNote.value.id, { content: md })
+  // 内容一变，反链和 [[ ]] 指向可能就变了，防抖重算
+  linkStore.refreshSoon()
 }
 
 // 处理源码模式下的输入事件，确保内容实时同步
 function handleSourceInput(e: Event) {
+  if (currentNote.value?.loadError) return
   const target = e.target as HTMLTextAreaElement
   localContent.value = target.value
   if (currentNote.value) {
@@ -809,6 +857,7 @@ function handleSourceInput(e: Event) {
 }
 
 function handleSourceKeydown(e: KeyboardEvent) {
+  if (currentNote.value?.loadError) return
   if (searchVisible.value) {
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -875,9 +924,23 @@ function handleToggleSourceMode() {
         :key="currentNote?.id"
         :class="[`dir-${noteStore.navDirection}`, { 'vortex-deleting': vortexDeleting }]"
       >
+        <!-- 读取失败：不渲染编辑器，避免把空正文当有效内容编辑 / 写回 -->
+        <div v-if="isLoadFailed" class="load-error-state" @click.stop>
+          <i class="i-mdi-file-alert-outline load-error-icon"></i>
+          <div class="load-error-title">{{ $t('editor.loadErrorTitle') }}</div>
+          <div class="load-error-desc">{{ $t('editor.loadErrorDesc') }}</div>
+          <div v-if="currentNote?.loadError" class="load-error-reason" :title="currentNote.loadError">
+            {{ currentNote.loadError }}
+          </div>
+          <button class="load-error-retry" :disabled="retryingLoad" @click="handleRetryLoad">
+            <i :class="retryingLoad ? 'i-mdi-loading spinning' : 'i-mdi-refresh'"></i>
+            {{ $t('editor.retry') }}
+          </button>
+        </div>
+
         <!-- 源码模式编辑 -->
         <textarea
-          v-if="isSourceMode"
+          v-else-if="isSourceMode"
           ref="sourceTextareaRef"
           :value="localContent"
           @input="handleSourceInput"
@@ -1073,6 +1136,24 @@ function handleToggleSourceMode() {
       <!-- save indicator -->
       <div v-if="isSaving" class="save-indicator" @click.stop>
         <i class="i-mdi-loading spinning"></i>
+      </div>
+
+      <!-- save failure / retry status -->
+      <div
+        v-if="saveErrorMessage || noteStore.saveRetryPending"
+        class="save-status"
+        :class="{ 'is-pending': noteStore.saveRetryPending }"
+        @click.stop
+      >
+        <i class="i-mdi-alert-circle-outline save-status-icon"></i>
+        <span class="save-status-text">
+          {{ noteStore.saveRetryPending ? $t('editor.saveRetrying') : $t('editor.saveFailed') }}
+        </span>
+        <span v-if="saveErrorMessage" class="save-status-reason" :title="saveErrorMessage">{{ saveErrorMessage }}</span>
+        <button class="save-status-retry" :disabled="retryingSave" @click="handleRetrySave">
+          <i :class="retryingSave ? 'i-mdi-loading spinning' : 'i-mdi-refresh'"></i>
+          {{ $t('editor.retrySave') }}
+        </button>
       </div>
     </div>
   </div>
@@ -1754,6 +1835,118 @@ function handleToggleSourceMode() {
   -webkit-backdrop-filter: blur(10px);
   user-select: none;
   -webkit-user-select: none;
+}
+
+.load-error-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px;
+  text-align: center;
+  color: var(--color-text-secondary);
+}
+
+.load-error-icon {
+  font-size: 36px;
+  color: #e5484d;
+  opacity: 0.85;
+}
+
+.load-error-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.load-error-desc {
+  max-width: 420px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.load-error-reason {
+  max-width: 420px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.load-error-retry,
+.save-status-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  border-radius: 14px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #fff;
+  background-color: #e5484d;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.load-error-retry:disabled,
+.save-status-retry:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.save-status {
+  position: absolute;
+  bottom: 60px;
+  right: 24px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, calc(100% - 48px));
+  padding: 6px 8px 6px 12px;
+  border-radius: 16px;
+  background-color: var(--color-surface);
+  box-shadow: var(--shadow-md);
+  font-size: 12px;
+  color: var(--color-text);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.save-status-icon {
+  flex-shrink: 0;
+  font-size: 16px;
+  color: #e5484d;
+}
+
+.save-status-text {
+  flex-shrink: 0;
+  font-weight: 500;
+}
+
+.save-status-reason {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+}
+
+.save-status-retry {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 12px;
+}
+
+.save-status-retry i {
+  font-size: 13px;
 }
 
 .spinning {

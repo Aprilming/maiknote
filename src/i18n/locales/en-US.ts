@@ -398,6 +398,12 @@ export default {
   'editor.searchNext': 'Next match (Enter)',
   'editor.searchClose': 'Close search (Esc)',
   'editor.noteIndicator': '{index} / {total}',
+  'editor.loadErrorTitle': 'Failed to load note',
+  'editor.loadErrorDesc': 'Saving is paused to avoid overwriting the original file. Check file permissions or sync status, then retry.',
+  'editor.retry': 'Retry',
+  'editor.saveFailed': 'Save failed',
+  'editor.saveRetrying': 'Save failed, waiting to retry',
+  'editor.retrySave': 'Retry save',
   'editor.copy': 'Copy',
   'editor.paste': 'Paste',
 

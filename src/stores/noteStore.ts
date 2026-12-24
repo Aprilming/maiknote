@@ -110,8 +110,22 @@ export const useNoteStore = defineStore('note', () => {
     return `${stem} ${i}.md`
   }
 
+  function errorMessage(e: unknown): string {
+    return e instanceof Error ? e.message : String(e)
+  }
+
+  /** 记录一次保存失败并标记仍在重试队列中；成功落盘后由 runPendingSave 统一清除 */
+  function recordSaveFailure(e: unknown): void {
+    saveError.value = errorMessage(e)
+    saveRetryPending.value = true
+  }
+
   /** 把一条笔记的文件同步到磁盘：标题改名会顺手重命名文件 */
   async function syncNoteFileToDisk(note: Note): Promise<void> {
+    // 读取失败的笔记正文不可信（可能是占位空串），绝不允许写盘覆盖原文件
+    if (note.loadError) {
+      throw new Error(`笔记读取失败，已暂停保存：${note.loadError}`)
+    }
     const dir = dirRelPath(note.directoryId)
     const desired = uniqueFileName(note.directoryId, fileNameForTitle(note.title), note.id)
     if (note.fileName && note.fileName !== desired) {
@@ -149,6 +163,12 @@ export const useNoteStore = defineStore('note', () => {
   // 当前 notes 属于哪个工作空间（loadNotes 结束时写入）：切空间时用来判断数据是否已经换成新空间的
   const loadedWorkspaceId = ref<string>('')
   const loadError = ref<Error | null>(null)
+  /** 最近一次保存失败的原因（null = 正常）；成功落盘后清空 */
+  const saveError = ref<string | null>(null)
+  /** 是否有失败改动仍在重试队列中等待下次落盘 */
+  const saveRetryPending = ref(false)
+  /** 重试读取成功后递增的轻量信号：通知编辑器强制同步正文并重建实例 */
+  const noteReloadToken = ref(0)
   const filterDirectoryId = ref<string | null>(null) // null = root 目录
   const deletingNoteId = ref<string | null>(null) // 正在播放删除动画的笔记 ID
   // 导航方向：由导航行为显式设置，编辑器直接绑定此值控制切换动画（上一条=left、下一条/新建=right）
@@ -224,6 +244,8 @@ export const useNoteStore = defineStore('note', () => {
   // Helper: Check if note is empty
   function isNoteEmpty(note: Note | null): boolean {
     if (!note) return false
+    // 读取失败的笔记只是暂时没拿到正文，不能当空笔记删掉
+    if (note.loadError) return false
     // 空行标记是零宽空格，trim() 不会去掉它，这里显式清掉再判断
     return !note.content || note.content.replace(/\u200b/g, '').trim() === ''
   }
@@ -272,9 +294,13 @@ export const useNoteStore = defineStore('note', () => {
   function runPendingSaveInBackground(): void {
     void runPendingSave().catch((e) => {
       console.error('Background save failed, re-queueing pending writes:', e)
+      recordSaveFailure(e)
       for (const id of inFlightNoteIds) pendingSaveNotes.add(id)
       if (inFlightMetadata) metadataSavePending = true
-      if (pendingSaveNotes.size === 0 && !metadataSavePending) return
+      if (pendingSaveNotes.size === 0 && !metadataSavePending) {
+        saveRetryPending.value = false
+        return
+      }
       if (saveTimeout) clearTimeout(saveTimeout)
       const autoSaveInterval = useSettingStore().settings.autoSaveInterval
       const delay = autoSaveInterval > 0 ? autoSaveInterval : 500
@@ -287,7 +313,12 @@ export const useNoteStore = defineStore('note', () => {
    */
   function scheduleSave(note?: Note) {
     if (note) {
-      pendingSaveNotes.add(note.id)
+      // 读取失败的笔记禁止自动保存正文，但 metadata（标题/颜色/置顶等）仍可落盘
+      if (note.loadError) {
+        metadataSavePending = true
+      } else {
+        pendingSaveNotes.add(note.id)
+      }
     } else {
       metadataSavePending = true
     }
@@ -333,7 +364,7 @@ export const useNoteStore = defineStore('note', () => {
         pendingSaveNotes.clear()
         const notesToSave = ids
           .map(id => notes.value.find(n => n.id === id))
-          .filter((n): n is Note => n !== undefined)
+          .filter((n): n is Note => n !== undefined && !n.loadError)
         const writeMetadata = metadataSavePending || notesToSave.length > 0
         metadataSavePending = false
         inFlightNoteIds = ids
@@ -347,6 +378,7 @@ export const useNoteStore = defineStore('note', () => {
           } catch (e) {
             console.error('Failed to save note to iCloud:', e)
             failed = true
+            recordSaveFailure(e)
             // 写失败的重新排队，等末尾的定时器重试
             pendingSaveNotes.add(note.id)
           }
@@ -358,6 +390,7 @@ export const useNoteStore = defineStore('note', () => {
           } catch (e) {
             console.error('Failed to save metadata to iCloud:', e)
             failed = true
+            recordSaveFailure(e)
             metadataSavePending = true
           }
         }
@@ -379,10 +412,34 @@ export const useNoteStore = defineStore('note', () => {
 
     if (pendingSaveNotes.size > 0 || metadataSavePending) {
       // 还有没落盘的（失败重排或这期间又改过），按自动保存间隔续排一轮
+      if (saveError.value) saveRetryPending.value = true
       if (saveTimeout) clearTimeout(saveTimeout)
       const autoSaveInterval = useSettingStore().settings.autoSaveInterval
       const delay = autoSaveInterval > 0 ? autoSaveInterval : 500
       saveTimeout = setTimeout(runPendingSaveInBackground, delay) as unknown as number
+    } else {
+      // 队列彻底清空 = 所有改动都已成功落盘，恢复正常状态
+      saveError.value = null
+      saveRetryPending.value = false
+    }
+  }
+
+  /** 手动重试：立刻把队列里等待重试的改动重新落盘一遍 */
+  async function retryPendingSave(): Promise<void> {
+    if (saveTimeout) {
+      clearTimeout(saveTimeout)
+      saveTimeout = null
+    }
+    if (pendingSaveNotes.size === 0 && !metadataSavePending) {
+      saveError.value = null
+      saveRetryPending.value = false
+      return
+    }
+    try {
+      await runPendingSave()
+    } catch (e) {
+      console.error('Manual save retry failed:', e)
+      recordSaveFailure(e)
     }
   }
 
@@ -461,7 +518,15 @@ export const useNoteStore = defineStore('note', () => {
       for (const item of metadata.notes) {
         // Read content from file (from directory if applicable)
         const fileName = item.fileName ?? fileNameForTitle(item.title)
-        const content = await fs.readNote(fileName, dirRelPath(item.directoryId))
+        let content = ''
+        let loadError: string | undefined
+        try {
+          content = await fs.readNote(fileName, dirRelPath(item.directoryId))
+        } catch (e) {
+          // 读取异常不是空文件：标记错误态并阻止后续保存，等用户重试读取
+          loadError = errorMessage(e)
+          console.error(`Failed to read note ${fileName}, save paused until retry:`, e)
+        }
 
         loadedNotes.push({
           id: item.id,
@@ -477,6 +542,7 @@ export const useNoteStore = defineStore('note', () => {
           color: item.color,
           trashedAt: item.trashedAt,
           fileName,
+          ...(loadError ? { loadError } : {}),
         })
       }
 
@@ -533,6 +599,7 @@ export const useNoteStore = defineStore('note', () => {
       await saveMetadataToCloud()
     } catch (e) {
       console.error('Failed to persist metadata, queued for retry:', e)
+      recordSaveFailure(e)
       metadataSavePending = true
       scheduleSave()
     }
@@ -584,12 +651,16 @@ export const useNoteStore = defineStore('note', () => {
    */
   async function persistNoteNow(id: string): Promise<void> {
     const note = notes.value.find(n => n.id === id)
-    if (!note) return
+    if (!note || note.loadError) return
     try {
       await syncNoteFileToDisk(note)
       await saveMetadataToCloud()
     } catch (e) {
-      console.error('Failed to persist note now:', e)
+      console.error('Failed to persist note now, queued for retry:', e)
+      recordSaveFailure(e)
+      pendingSaveNotes.add(note.id)
+      metadataSavePending = true
+      scheduleSave()
     }
   }
 
@@ -699,6 +770,7 @@ export const useNoteStore = defineStore('note', () => {
       await saveNoteToCloud(note)
     } catch (e) {
       console.error('Failed to save new note to iCloud, queued for retry:', e)
+      recordSaveFailure(e)
       pendingSaveNotes.add(note.id)
       metadataSavePending = true
       scheduleSave()
@@ -870,6 +942,8 @@ export const useNoteStore = defineStore('note', () => {
     const index = notes.value.findIndex(n => n.id === id)
     if (index !== -1) {
       const note = notes.value[index]
+      // 加载失败的笔记正文不可信（可能是占位空串）：拒绝任何正文写入，等待重试读取成功
+      if (note.loadError && updates.content !== undefined) return
       const previousTitle = note.title
       // 原地更新字段而非替换数组元素，避免每次内容变化都触发所有依赖 notes 的计算属性重算
       Object.assign(note, updates, { updatedAt: Date.now() })
@@ -1347,9 +1421,29 @@ export const useNoteStore = defineStore('note', () => {
   /**
    * 重命名笔记：文件名 + 正文标题行一起改名，保持「文件名 = 标题」
    */
+  /**
+   * 重新读取某条加载失败的笔记：成功后解除错误态、恢复正常编辑与保存
+   */
+  async function retryLoadNote(id: string): Promise<boolean> {
+    const note = notes.value.find(n => n.id === id)
+    if (!note) return false
+    try {
+      const content = await fs.readNote(noteFile(note), dirRelPath(note.directoryId))
+      note.content = content
+      delete note.loadError
+      // 通知编辑器：正文已恢复，必须同步 store 最新内容并重建实例，避免残留空串写回
+      if (currentNoteId.value === id) noteReloadToken.value++
+      return true
+    } catch (e) {
+      note.loadError = errorMessage(e)
+      console.error(`Retry read note ${noteFile(note)} failed:`, e)
+      return false
+    }
+  }
+
   async function renameNoteFile(noteId: string, rawName: string): Promise<boolean> {
     const note = notes.value.find(n => n.id === noteId)
-    if (!note) return false
+    if (!note || note.loadError) return false
     const trimmed = String(rawName ?? '').replace(/\.md$/i, '').trim()
     if (!trimmed) return false
     const stem = sanitizePathSegment(trimmed)
@@ -1467,6 +1561,8 @@ export const useNoteStore = defineStore('note', () => {
     searchQuery.value = ''
     filterDirectoryId.value = null
     loadError.value = null
+    saveError.value = null
+    saveRetryPending.value = false
     orphanFiles.value = []
     await loadNotes()
   }
@@ -1494,6 +1590,9 @@ export const useNoteStore = defineStore('note', () => {
     isLoading,
     loadedWorkspaceId,
     loadError,
+    saveError,
+    saveRetryPending,
+    noteReloadToken,
     filterDirectoryId,
     deletingNoteId,
     navDirection,
@@ -1548,6 +1647,8 @@ export const useNoteStore = defineStore('note', () => {
     initialize,
     reload,
     flushPendingSave,
+    retryPendingSave,
+    retryLoadNote,
     loadNotes,
     saveNoteToCloud,
     persistNoteNow,

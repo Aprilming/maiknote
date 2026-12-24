@@ -111,6 +111,8 @@ export function useFileSystem() {
 
   /**
    * Read a single note file (optionally from a directory folder)
+   * 文件不存在由 Rust 侧返回空串；权限 / 同步占位 / I/O 异常会 reject，
+   * 绝不能在这里折叠成空串，否则上层会把读取失败当空笔记再写回去覆盖原文件。
    */
   async function readNote(fileName: string, dir?: string): Promise<string> {
     try {
@@ -120,7 +122,7 @@ export function useFileSystem() {
       return await safeInvoke<string>('read_note', args)
     } catch (e) {
       console.error(`Failed to read note ${fileName}:`, e)
-      return ''
+      throw withContext(`Failed to read note ${fileName}`, e)
     }
   }
 

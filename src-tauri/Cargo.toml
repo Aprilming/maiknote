@@ -40,9 +40,11 @@ cocoa = "0.25"
 window-vibrancy = "0.5"
 objc2 = "0.6"
 objc2-foundation = "0.3"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.5"
-libc = "0.2"
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
