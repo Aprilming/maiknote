@@ -68,9 +68,12 @@ impl Default for WebdavWorkspaceConfig {
 pub struct WebdavConfig {
     #[serde(default = "config_version")]
     pub version: u32,
-    /// 云同步总开关：打开后自动同步全部工作空间与全部内容（类似 iCloud）
+    /// 云同步总开关：打开后开启云同步能力（按同步方式决定手动或自动同步）
     #[serde(default)]
     pub enabled: bool,
+    /// 同步方式："manual" 手动同步（默认）/ "auto" 自动同步
+    #[serde(default = "default_sync_mode")]
+    pub sync_mode: String,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
@@ -93,11 +96,22 @@ pub(crate) fn default_local_sync_root() -> String {
     String::new()
 }
 
+pub(crate) fn default_sync_mode() -> String {
+    "manual".to_string()
+}
+
+impl WebdavConfig {
+    pub fn is_auto_sync(&self) -> bool {
+        self.sync_mode == "auto"
+    }
+}
+
 impl Default for WebdavConfig {
     fn default() -> Self {
         Self {
             version: 2,
             enabled: false,
+            sync_mode: default_sync_mode(),
             url: String::new(),
             username: String::new(),
             insecure_tls: false,
@@ -303,6 +317,8 @@ pub(crate) struct Dav {
     base_path: String,
     user: String,
     pass: String,
+    /// 本次客户端生命周期内已确认存在的目录，避免反复对父目录发 MKCOL 撞服务端 500/限流
+    ensured_dirs: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl Dav {
@@ -329,7 +345,37 @@ impl Dav {
             .danger_accept_invalid_certs(insecure_tls)
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-        Ok(Self { client, base, base_path, user: user.to_string(), pass: pass.to_string() })
+        Ok(Self {
+            client,
+            base,
+            base_path,
+            user: user.to_string(),
+            pass: pass.to_string(),
+            ensured_dirs: std::sync::Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    fn has_ensured_dir(&self, rel: &str) -> bool {
+        let norm = rel.trim_matches('/');
+        self.ensured_dirs.lock().map(|g| g.contains(norm)).unwrap_or(false)
+    }
+
+    fn mark_ensured_dir(&self, rel: &str) {
+        let norm = rel.trim_matches('/');
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.ensured_dirs.lock() {
+            g.insert(norm.to_string());
+        }
+    }
+
+    fn forget_ensured_dir(&self, rel: &str) {
+        let norm = rel.trim_matches('/');
+        if let Ok(mut g) = self.ensured_dirs.lock() {
+            let prefix = format!("{norm}/");
+            g.retain(|d| d != norm && !d.starts_with(&prefix));
+        }
     }
 
     /// 相对路径 → 绝对地址；dir=true 时补尾部斜杠（多数服务端靠它区分集合）
@@ -410,35 +456,54 @@ impl Dav {
 <d:resourcetype/><d:getetag/><d:getcontentlength/><d:getlastmodified/>
 </d:prop></d:propfind>"#;
         let url = self.url(rel, true);
-        let resp = self
-            .send("PROPFIND", &url, Some(depth), Some(BODY.as_bytes().to_vec()), Some("application/xml; charset=utf-8"))
-            .await?;
-        let status = resp.status();
-        if status.as_u16() == 404 {
-            return Ok(None);
+        for attempt in 1..=3u32 {
+            let resp = self
+                .send("PROPFIND", &url, Some(depth), Some(BODY.as_bytes().to_vec()), Some("application/xml; charset=utf-8"))
+                .await?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Ok(None);
+            }
+            if is_retryable_status(status) && attempt < 3 {
+                tokio::time::sleep(retry_backoff(attempt)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(status_error("PROPFIND", rel, resp).await);
+            }
+            let text = resp.text().await.map_err(|e| format!("读响应失败: {e}"))?;
+            return Ok(Some(parse_multistatus(&text, &self.base_path)));
         }
-        if !status.is_success() {
-            return Err(friendly_status(status));
-        }
-        let text = resp.text().await.map_err(|e| format!("读响应失败: {e}"))?;
-        Ok(Some(parse_multistatus(&text, &self.base_path)))
+        Err(format!("服务器返回 500（PROPFIND /{}）", rel.trim_start_matches('/')))
     }
 
     async fn mkcol(&self, rel: &str) -> Result<(), String> {
-        let url = self.url(rel, true);
-        let resp = self.send("MKCOL", &url, None, None, None).await?;
-        let status = resp.status();
-        if status.is_success() || status.as_u16() == 405 {
-            // 405 = 已经在了，正常
+        if self.has_ensured_dir(rel) {
             return Ok(());
         }
-        // 两台设备同时建同一个目录时，有的服务端会甩 500（EEXIST）：复查一下是不是已经在了
-        if let Ok(entries) = self.propfind(rel, "0").await {
-            if entries.iter().any(|e| e.is_dir) {
+        let url = self.url(rel, true);
+        for attempt in 1..=2u32 {
+            let resp = self.send("MKCOL", &url, None, None, None).await?;
+            let status = resp.status();
+            if status.is_success() || status.as_u16() == 405 {
+                // 405 = 已经在了，正常
+                self.mark_ensured_dir(rel);
                 return Ok(());
             }
+            // 两台设备同时建同一个目录或目录已存在时，有的服务端会甩 500（EEXIST）/ 301 / 409：复查一下是不是已经在了
+            if let Ok(Some(entries)) = self.propfind_opt(rel, "0").await {
+                if entries.iter().any(|e| e.is_dir) {
+                    self.mark_ensured_dir(rel);
+                    return Ok(());
+                }
+            }
+            if is_retryable_status(status) && attempt < 2 {
+                tokio::time::sleep(retry_backoff(attempt)).await;
+                continue;
+            }
+            return Err(status_error("MKCOL", rel, resp).await);
         }
-        Err(friendly_status(status))
+        Err(format!("服务器返回 500（MKCOL /{}）", rel.trim_start_matches('/')))
     }
 
     /// 逐级建目录：A/B/C 会先建 A、再 A/B、再 A/B/C
@@ -496,13 +561,27 @@ impl Dav {
     pub(crate) async fn put(&self, rel: &str, body: Vec<u8>) -> Result<PutMeta, String> {
         let url = self.url(rel, false);
         let size = body.len() as u64;
-        let resp = self
-            .send_long("PUT", &url, Some(body), Some("application/octet-stream"))
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(friendly_status(status));
+        let mut resp_ok: Option<reqwest::Response> = None;
+        for attempt in 1..=3u32 {
+            let resp = self
+                .send_long("PUT", &url, Some(body.clone()), Some("application/octet-stream"))
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                resp_ok = Some(resp);
+                break;
+            }
+            // Nginx < 1.21.4 的 ngx_http_dav_module 对 0 字节 PUT 必返 500，无需白等重试
+            if size == 0 && status.as_u16() == 500 {
+                return Err(status_error("PUT", rel, resp).await);
+            }
+            if is_retryable_status(status) && attempt < 3 {
+                tokio::time::sleep(retry_backoff(attempt)).await;
+                continue;
+            }
+            return Err(status_error("PUT", rel, resp).await);
         }
+        let resp = resp_ok.ok_or_else(|| format!("服务器返回 500（PUT /{}）", rel.trim_start_matches('/')))?;
         let etag = header_etag(&resp);
         let mtime = header_last_modified(&resp);
         if !etag.is_empty() {
@@ -528,13 +607,18 @@ impl Dav {
     pub(crate) async fn get(&self, rel: &str) -> Result<Vec<u8>, String> {
         let url = self.url(rel, false);
         let mut last = String::new();
-        // 慢链路 + 偶发断流：同一次同步里最多试 3 遍，别因为一次抖动就把文件判失败
-        for _attempt in 1..=3 {
+        // 慢链路 + 偶发断流/5xx：同一次同步里最多试 3 遍，别因为一次抖动就把文件判失败
+        for attempt in 1..=3u32 {
             match self.send_long("GET", &url, None, None).await {
                 Ok(resp) => {
                     let status = resp.status();
+                    if is_retryable_status(status) && attempt < 3 {
+                        last = status_error("GET", rel, resp).await;
+                        tokio::time::sleep(retry_backoff(attempt)).await;
+                        continue;
+                    }
                     if !status.is_success() {
-                        return Err(friendly_status(status));
+                        return Err(status_error("GET", rel, resp).await);
                     }
                     match resp.bytes().await {
                         Ok(bytes) => return Ok(bytes.to_vec()),
@@ -550,16 +634,23 @@ impl Dav {
 
     pub(crate) async fn get_optional(&self, rel: &str) -> Result<Option<Vec<u8>>, String> {
         let url = self.url(rel, false);
-        let resp = self.send("GET", &url, None, None, None).await?;
-        let status = resp.status();
-        if status.as_u16() == 404 {
-            return Ok(None);
+        for attempt in 1..=3u32 {
+            let resp = self.send("GET", &url, None, None, None).await?;
+            let status = resp.status();
+            if status.as_u16() == 404 {
+                return Ok(None);
+            }
+            if is_retryable_status(status) && attempt < 3 {
+                tokio::time::sleep(retry_backoff(attempt)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(status_error("GET", rel, resp).await);
+            }
+            let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {e}"))?;
+            return Ok(Some(bytes.to_vec()));
         }
-        if !status.is_success() {
-            return Err(friendly_status(status));
-        }
-        let bytes = resp.bytes().await.map_err(|e| format!("下载失败: {e}"))?;
-        Ok(Some(bytes.to_vec()))
+        Err(format!("服务器返回 500（GET /{}）", rel.trim_start_matches('/')))
     }
     /// 按 Range 分片下载：单块失败只重试这一块，慢链路也能一块块啃下来
     async fn get_sized(&self, rel: &str, size: u64) -> Result<Vec<u8>, String> {
@@ -577,7 +668,7 @@ impl Dav {
             let end = (start + CHUNK - 1).min(size - 1);
             let mut last = String::new();
             let mut progressed = false;
-            for _attempt in 1..=3 {
+            for attempt in 1..=3u32 {
                 let rb = self
                     .client
                     .request(reqwest::Method::GET, &url)
@@ -599,8 +690,13 @@ impl Dav {
                         Err(e) => Err(format!("下载失败: {e}")),
                     };
                 }
+                if is_retryable_status(status) && attempt < 3 {
+                    last = status_error("GET", rel, resp).await;
+                    tokio::time::sleep(retry_backoff(attempt)).await;
+                    continue;
+                }
                 if !status.is_success() {
-                    return Err(friendly_status(status));
+                    return Err(status_error("GET", rel, resp).await);
                 }
                 match resp.bytes().await {
                     Ok(b) if !b.is_empty() => {
@@ -625,9 +721,10 @@ impl Dav {
         let resp = self.send("DELETE", &url, None, None, None).await?;
         let status = resp.status();
         if status.is_success() || status.as_u16() == 404 {
+            self.forget_ensured_dir(rel);
             return Ok(());
         }
-        Err(friendly_status(status))
+        Err(status_error("DELETE", rel, resp).await)
     }
 
     /// 拉一棵远端子树：返回（文件表, 已经存在的目录集合）。
@@ -735,6 +832,74 @@ fn friendly_net_error(err: &reqwest::Error) -> String {
         return format!("连不上服务器：{text}");
     }
     format!("请求失败：{text}")
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 500 | 502 | 503 | 504)
+}
+
+fn retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(300 * u64::from(attempt) * u64::from(attempt))
+}
+
+fn extract_error_snippet(raw: &str) -> String {
+    // 去掉 HTML 标签与多余空白，只留一小段可读信息给诊断用
+    let mut out = String::with_capacity(raw.len().min(160));
+    let mut in_tag = false;
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            '>' => in_tag = false,
+            c if in_tag => {
+                let _ = c;
+            }
+            c if c.is_whitespace() => {
+                if !prev_space && !out.is_empty() {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                prev_space = false;
+                if out.chars().count() >= 100 {
+                    break;
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+async fn status_error(method: &str, rel: &str, resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let base = friendly_status(status);
+    let path = rel.trim_start_matches('/');
+    let body = resp.text().await.unwrap_or_default();
+    let snippet = extract_error_snippet(&body);
+    if snippet.is_empty() {
+        eprintln!("[webdav] {method} /{path} -> {status}");
+    } else {
+        eprintln!("[webdav] {method} /{path} -> {status} ({snippet})");
+    }
+    if status.is_server_error() {
+        if snippet.is_empty() {
+            format!("{base}（{method} /{path}）")
+        } else {
+            format!("{base}（{method} /{path}：{snippet}）")
+        }
+    } else if !path.is_empty() && matches!(status.as_u16(), 403 | 404 | 405 | 409 | 423 | 507) {
+        format!("{base}（{method} /{path}）")
+    } else {
+        base
+    }
 }
 
 fn friendly_status(status: reqwest::StatusCode) -> String {

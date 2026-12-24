@@ -48,6 +48,11 @@ const treeFontScale = computed(() => {
   const size = Number(settingStore.settings.fileTreeFontSize) || 12.5
   return Math.min(18, Math.max(11, size)) / 12.5
 })
+
+// 标题栏常显（窗口置顶或设置为常显）时，文件树卡片整体下移，避免顶部的空间切换器被挡住
+const titleBarAlwaysVisible = computed(
+  () => settingStore.settings.alwaysOnTop || settingStore.settings.titleBarBehavior === 'always-show'
+)
 const { t } = useI18n()
 
 const { isDark } = useTheme()
@@ -981,7 +986,7 @@ onBeforeUnmount(() => {
   <aside
     class="file-tree"
     data-filetree
-    :class="{ resizing }"
+    :class="{ resizing, 'under-titlebar': titleBarAlwaysVisible }"
     :style="{ width: `${props.width}px`, '--tree-fs-scale': treeFontScale }"
     @contextmenu.prevent
   >
@@ -1514,6 +1519,12 @@ onBeforeUnmount(() => {
   min-height: 0;
   user-select: none;
   -webkit-user-select: none;
+  transition: margin-top var(--duration-normal) var(--ease-out);
+}
+
+/* 悬浮标题栏常显时（置顶 / 始终显示）让出顶部位置：8px 上边距 + 40px 标题栏 + 8px 间距 */
+.file-tree.under-titlebar {
+  margin-top: 56px;
 }
 
 .file-tree.resizing {

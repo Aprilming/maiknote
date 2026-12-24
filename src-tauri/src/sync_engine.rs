@@ -713,6 +713,11 @@ fn remote_file_rel(root_rel: &str, ws_id: &str, key: &str) -> Result<String, Str
     }
 }
 
+/// 空文件（0 字节）的固定 SHA-256。
+/// Nginx < 1.21.4 的 ngx_http_dav_module 对 0 字节 PUT 会直接返回 500（无 temp_file），
+/// 清单本身已经记录了 size=0 与该哈希，下载侧可直接还原空文件，上传侧遇 500 时可安全降级。
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 async fn upload_remote_file(
     dav: &Dav,
     root_rel: &str,
@@ -730,7 +735,14 @@ async fn upload_remote_file(
     if let Some((parent, _)) = rel.rsplit_once('/') {
         dav.ensure_dir_chain(parent).await?;
     }
-    dav.put(&rel, bytes.to_vec()).await?;
+    if let Err(e) = dav.put(&rel, bytes.to_vec()).await {
+        if bytes.is_empty() && hash == EMPTY_SHA256 && e.contains("500") {
+            eprintln!("[sync_engine] 服务端不支持 0 字节 PUT ({rel})，已按空文件记录到清单: {e}");
+            let _ = dav.delete(&rel).await;
+            return Ok(());
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -742,6 +754,9 @@ async fn fetch_remote_file(
     key: &str,
     expected_hash: &str,
 ) -> Result<Vec<u8>, String> {
+    if expected_hash == EMPTY_SHA256 {
+        return Ok(Vec::new());
+    }
     if is_sha256(expected_hash) {
         if let Some(bytes) = blob_cache_get(app, expected_hash) {
             return Ok(bytes);
@@ -786,7 +801,6 @@ async fn save_history(
     };
     let p_hash = path_hash(key);
     let dir_rel = format!("{}/{p_hash}", workspace_history_rel(ws_id));
-    dav.ensure_dir_chain(&dir_rel).await?;
     let id = format!("{}-{}", now_nanos(), &hash[..8]);
     let item = HistoryItem {
         id: id.clone(),
@@ -798,10 +812,14 @@ async fn save_history(
         size: content.len() as u64,
     };
     let body = serde_json::to_vec_pretty(&item).map_err(|e| e.to_string())?;
-    dav.put(&format!("{dir_rel}/{id}.blob"), content).await?;
-    dav.put(&format!("{dir_rel}/{id}.json"), body.clone()).await?;
+    // 先写本地历史镜像，保证即便云端历史上传失败，本机仍有可恢复备份
     let mirror = local_state_dir.join("history").join(&p_hash).join(format!("{id}.json"));
     write_file_atomic(&mirror, &body)?;
+    dav.ensure_dir_chain(&dir_rel).await?;
+    if !content.is_empty() {
+        dav.put(&format!("{dir_rel}/{id}.blob"), content).await?;
+    }
+    dav.put(&format!("{dir_rel}/{id}.json"), body).await?;
     Ok(())
 }
 
@@ -1372,6 +1390,66 @@ async fn force_push(
     Ok(())
 }
 
+fn is_ignored_remote_rel(rel: &str) -> bool {
+    let trimmed = rel.trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg.starts_with('.') || seg == "node_modules" || seg.ends_with(".mn-sync-tmp") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 直接扫描云端实际明文目录（含自定义空间的 meta 目录），供「下载覆盖本地」作为唯一真相源。
+/// 这样即使云端文件是老版本上传、手工拷入、或新清单里漏记的，也能全部拉回本地。
+async fn scan_remote_for_pull(
+    dav: &Dav,
+    root_rel: &str,
+    ws_id: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let root_norm = root_rel.trim_matches('/');
+    let prefix = format!("{root_norm}/");
+    let (files, _) = dav.list_tree(root_norm).await?;
+    for (remote_rel, entry) in files {
+        if entry.is_dir || entry.size > MAX_BYTES {
+            continue;
+        }
+        let Some(rest) = remote_rel.strip_prefix(&prefix) else { continue; };
+        if is_ignored_remote_rel(rest) {
+            continue;
+        }
+        let is_root_file = !rest.contains('/');
+        if ws_id == "icloud" && is_root_file && rest.ends_with(".json") {
+            map.insert(format!("m/{rest}"), remote_rel);
+        } else if is_root_file && RESERVED_ROOT_JSON.contains(&rest) {
+            continue;
+        } else {
+            map.insert(format!("c/{rest}"), remote_rel);
+        }
+    }
+    if ws_id != "icloud" {
+        let meta_rel = workspace_meta_rel(ws_id);
+        let meta_prefix = format!("{}/", meta_rel.trim_matches('/'));
+        if let Some(entries) = dav.propfind_opt(&meta_rel, "1").await? {
+            for entry in entries {
+                if entry.is_dir || entry.size > MAX_BYTES {
+                    continue;
+                }
+                let Some(name) = entry.rel.strip_prefix(&meta_prefix) else { continue; };
+                if name.is_empty() || name.contains('/') || name.starts_with('.') || !name.ends_with(".json") {
+                    continue;
+                }
+                map.insert(format!("m/{name}"), entry.rel);
+            }
+        }
+    }
+    Ok(map)
+}
+
 async fn force_pull(
     app: &AppHandle,
     rt: &RuntimeWorkspace,
@@ -1385,52 +1463,123 @@ async fn force_pull(
     device_id: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let mut out: BTreeMap<String, Entry> = fetched.merged.clone();
-    for (key, entry) in fetched.merged.clone() {
-        if entry.is_live() {
+    emit_progress(app, &rt.id, "remote", 0, 0, "扫描云端目录");
+    let remote_actual = scan_remote_for_pull(dav, root_rel, &rt.id).await?;
+
+    // 合并：以云端实际目录为真相；同时保留清单里记录的 0 字节空文件（兼容 Nginx < 1.21.4 无法落空文件的情况）
+    let mut targets: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (key, remote_rel) in remote_actual {
+        targets.insert(key, Some(remote_rel));
+    }
+    for (key, entry) in &fetched.merged {
+        if entry.is_live() && entry.hash == EMPTY_SHA256 && !targets.contains_key(key) {
+            targets.insert(key.clone(), None);
+        }
+    }
+    if targets.is_empty() {
+        return Err(format!("远端 {root_rel} 里没有可下载的文件，为免清空本地，已取消本次覆盖"));
+    }
+
+    let remote_max = fetched.merged.values().map(|e| e.updated_at).max().unwrap_or(0);
+    let clock = state.clock.max(webdav::now_ms()).max(remote_max) + 1;
+    state.clock = clock;
+
+    let total = targets.len() as u32;
+    let mut done = 0u32;
+    let mut out: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut kept_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for (key, remote_rel_opt) in targets {
+        done += 1;
+        emit_progress(app, &rt.id, "transfer", done, total, &display_path(&key));
+
+        let bytes = match remote_rel_opt {
+            Some(remote_rel) => dav.get(&remote_rel).await?,
+            None => Vec::new(),
+        };
+        let actual_hash = sha256_hex(&bytes);
+        let _ = blob_cache_put(app, &actual_hash, &bytes);
+
+        let existing = local_files.get(&key).cloned();
+        let unchanged = existing.as_ref().is_some_and(|sc| sc.hash == actual_hash);
+        if unchanged {
+            report.skipped += 1;
+            if let Some(sc) = &existing {
+                kept_paths.insert(sc.path.clone());
+            }
+        } else {
             if key.starts_with("c/") {
-                if let Some(sc) = local_files.get(&key).cloned() {
-                    if sc.hash != entry.hash {
-                        if let Ok(old) = fs::read(&sc.path) {
-                            if sha256_hex(&old) == sc.hash {
-                                save_history(dav, &rt.id, local_state_dir, app, &key, &sc.hash, Some(&old), "强制下载前-本机", device_id).await?;
+                if let Some(sc) = &existing {
+                    if let Ok(old) = fs::read(&sc.path) {
+                        if sha256_hex(&old) == sc.hash {
+                            // 历史备份已先落本地；云端历史上传失败不应阻断「下载覆盖本地」
+                            if let Err(e) = save_history(dav, &rt.id, local_state_dir, app, &key, &sc.hash, Some(&old), "强制下载前-本机", device_id).await {
+                                eprintln!("[sync_engine] 强制下载前备份历史到云端失败 ({key}): {e}");
                             }
                         }
                     }
                 }
             }
-            let changed = apply_remote_live(app, rt, dav, root_rel, state, local_files, &key, &entry).await?;
-            if changed {
-                report.downloaded += 1;
-                if key.starts_with("m/") {
-                    report.meta_changed = true;
-                } else if let Some(rel) = key.strip_prefix("c/") {
-                    report.downloaded_files.push(rel.to_string());
-                }
-            } else {
-                report.skipped += 1;
+            let path = write_local_key(rt, &key, &bytes)?;
+            record_written(&key, &path, &bytes, state, local_files);
+            kept_paths.insert(path);
+            report.downloaded += 1;
+            if key.starts_with("m/") {
+                report.meta_changed = true;
+            } else if let Some(rel) = key.strip_prefix("c/") {
+                report.downloaded_files.push(rel.to_string());
             }
-            state.base.insert(key, entry);
-        } else {
-            if let Ok(removed) = remove_local_key(rt, &key, state, local_files) {
-                if removed {
-                    report.deleted += 1;
-                }
-            }
-            state.base.insert(key, entry);
         }
+
+        let mtime = local_files.get(&key).map(|s| s.mtime).unwrap_or_else(webdav::now_ms);
+        out.insert(key, Entry {
+            state: "live".to_string(),
+            hash: actual_hash,
+            size: bytes.len() as u64,
+            mtime,
+            updated_at: clock,
+            device: device_id.to_string(),
+        });
     }
+
+    // 清理本地多出来的文件（云端实际目录里没有的）
     let local_keys: Vec<String> = local_files.keys().cloned().collect();
     for key in local_keys {
-        if !matches!(fetched.merged.get(&key), Some(e) if e.is_live()) {
-            if remove_local_key(rt, &key, state, local_files)? {
-                report.deleted += 1;
-                if key.starts_with("m/") {
-                    report.meta_changed = true;
+        if out.contains_key(&key) {
+            continue;
+        }
+        // icloud 空间 content_root == meta_root，避免误删已保留的同物理路径文件（如 metadata.bak.json）
+        if let Some(sc) = local_files.get(&key).cloned() {
+            if kept_paths.contains(&sc.path) {
+                state.scan.remove(&key);
+                local_files.remove(&key);
+                continue;
+            }
+            if key.starts_with("c/") {
+                if let Ok(old) = fs::read(&sc.path) {
+                    if sha256_hex(&old) == sc.hash {
+                        let _ = save_history(dav, &rt.id, local_state_dir, app, &key, &sc.hash, Some(&old), "强制下载删除前-本机", device_id).await;
+                    }
                 }
             }
         }
+        if remove_local_key(rt, &key, state, local_files)? {
+            report.deleted += 1;
+            if key.starts_with("m/") {
+                report.meta_changed = true;
+            }
+        }
+        out.insert(key, Entry::deleted(clock, device_id));
     }
+
+    // 旧清单里存在、但云端实际目录里已不存在的条目，统一标记为 deleted，避免下次普通同步回流
+    for (key, entry) in &fetched.merged {
+        if entry.is_live() && !out.contains_key(key) {
+            out.insert(key.clone(), Entry::deleted(clock, device_id));
+        }
+    }
+
+    emit_progress(app, &rt.id, "manifest", total, total, "更新同步清单");
     publish_manifest(dav, state_rel, state, &out, device_id, &fetched.own_files).await?;
     state.base = std::mem::take(&mut out);
     state.paused_after_wipe = false;
@@ -2743,7 +2892,7 @@ fn spawn_background(app: AppHandle, ws_id: String, status: StatusMap, active: Ac
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
         let cfg = webdav::load_config_from_disk(&app);
-        if !cfg.enabled || cfg.url.trim().is_empty() {
+        if !cfg.enabled || !cfg.is_auto_sync() || cfg.url.trim().is_empty() {
             return;
         }
         let Ok(rt) = runtime_for(&app, &ws_id) else { return; };
@@ -2876,15 +3025,15 @@ async fn engine_loop(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Msg>, statu
     let mut pending: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         let cfg = webdav::load_config_from_disk(&app);
-        let enabled = cfg.enabled && !cfg.url.trim().is_empty();
-        if !enabled {
+        let auto_enabled = cfg.enabled && cfg.is_auto_sync() && !cfg.url.trim().is_empty();
+        if !auto_enabled {
             if !runtime.is_empty() {
                 runtime.clear();
                 local_seen.clear();
                 pending.clear();
                 sig.clear();
             }
-            // 总开关关闭时完全静默休眠，不发任何网络请求、不扫描磁盘
+            // 总开关关闭或处于手动同步模式时完全静默休眠，不发后台网络请求、不扫描磁盘；仅响应手动同步指令
             match rx.recv().await {
                 Some(Msg::Reload) => {
                     sig.clear();
@@ -3130,7 +3279,11 @@ pub async fn sync_history_restore(app: AppHandle, workspace_id: String, path: St
         return Err("这个历史版本已经不存在".to_string());
     };
     let item: HistoryItem = serde_json::from_slice(&item_bytes).map_err(|e| format!("历史记录格式不对: {e}"))?;
-    let restore_bytes = dav.get(&format!("{dir_rel}/{version_id}.blob")).await?;
+    let restore_bytes = if item.blob == EMPTY_SHA256 {
+        Vec::new()
+    } else {
+        dav.get(&format!("{dir_rel}/{version_id}.blob")).await?
+    };
     if sha256_hex(&restore_bytes) != item.blob {
         return Err("历史版本内容校验失败".to_string());
     }
@@ -3294,6 +3447,7 @@ mod tests {
         let mut v1 = webdav::WebdavConfig {
             version: 1,
             enabled: false,
+            sync_mode: webdav::default_sync_mode(),
             url: "https://dav.example.com".to_string(),
             username: "u".to_string(),
             insecure_tls: false,
@@ -3308,6 +3462,8 @@ mod tests {
         let v2 = webdav::migrate_config(v1);
         assert_eq!(v2.version, 2);
         assert!(v2.enabled);
+        assert_eq!(v2.sync_mode, "manual");
+        assert!(!v2.is_auto_sync());
         assert_eq!(v2.local_sync_root, "");
     }
 
@@ -3331,5 +3487,10 @@ mod tests {
         );
         assert!(!workspace_state_rel("icloud").contains("/."));
         assert!(!REGISTRY_REMOTE_DIR.contains("/."));
+    }
+
+    #[test]
+    fn empty_sha256_constant_matches_empty_bytes() {
+        assert_eq!(sha256_hex(b""), EMPTY_SHA256);
     }
 }

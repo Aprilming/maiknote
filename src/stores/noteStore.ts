@@ -1151,7 +1151,9 @@ export const useNoteStore = defineStore('note', () => {
 
   /** 依据磁盘上的文件重建一条笔记对象（文件本身不动） */
   async function buildNoteFromFileEntry(entry: NoteFileEntry): Promise<Note> {
-    const dirId = dirIdFromRel(entry.dir)
+    const dirId = entry.dir
+      ? await useDirectoryStore().ensureDirectoryPath(entry.dir)
+      : dirIdFromRel(entry.dir)
     const content = await fs.readNote(entry.fileName, entry.dir ?? undefined)
     const stamp = entry.modified ?? Date.now()
     return {
@@ -1520,6 +1522,10 @@ export const useNoteStore = defineStore('note', () => {
    * 只认同步报告点名的那些文件，不顺手把整盘残留都塞进笔记列表。
    */
   async function adoptSyncedFiles(rels: string[]): Promise<number> {
+    const normRel = (dir: string | undefined | null, fileName: string) => {
+      const cleanDir = (dir ?? '').replace(/^\/+|\/+$/g, '')
+      return cleanDir ? `${cleanDir}/${fileName}` : fileName
+    }
     const wanted = new Set(
       rels.filter(rel => /\.md$/i.test(rel)).map(rel => rel.replace(/^\/+/, ''))
     )
@@ -1527,16 +1533,21 @@ export const useNoteStore = defineStore('note', () => {
     try {
       const files = await fs.listNoteFiles()
       const known = new Set(
-        notes.value.map(n => (dirRelPath(n.directoryId) ?? '').replace(/^\/+/, '') + '/' + noteFile(n))
+        notes.value.map(n => normRel(dirRelPath(n.directoryId), noteFile(n)))
       )
       let added = 0
+      const adoptedPaths = new Set<string>()
       for (const file of files) {
-        const rel = (file.dir ?? '').replace(/^\/+/, '') + '/' + file.fileName
+        const rel = normRel(file.dir, file.fileName)
         if (!wanted.has(rel) || known.has(rel)) continue
         const note = await buildNoteFromFileEntry(file)
         notes.value.unshift(note)
         known.add(rel)
+        adoptedPaths.add(file.path)
         added++
+      }
+      if (adoptedPaths.size > 0) {
+        orphanFiles.value = orphanFiles.value.filter(f => !adoptedPaths.has(f.path))
       }
       if (added > 0) await saveMetadataToCloud()
       return added

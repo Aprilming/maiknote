@@ -136,6 +136,46 @@ export const useDirectoryStore = defineStore('directory', () => {
     await fs.writeDirectories(data)
   }
 
+  /**
+   * 按相对路径（如 "会议" 或 "工作/2026"）确保目录树里存在对应的目录节点。
+   * 用于同步拉取 / 磁盘残留收编：文件已在磁盘上，只需补齐 directories.json 索引。
+   */
+  async function ensureDirectoryPath(relPath: string): Promise<string | undefined> {
+    const segs = relPath
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean)
+    if (!segs.length) return undefined
+
+    let parentId: string | null = null
+    let changed = false
+    const now = Date.now()
+    for (const seg of segs) {
+      let dir = directories.value.find(d => d.parentId === parentId && d.name === seg)
+      if (!dir) {
+        dir = {
+          id: crypto.randomUUID(),
+          name: seg,
+          parentId,
+          createdAt: now,
+          updatedAt: now,
+        }
+        directories.value.push(dir)
+        changed = true
+      }
+      parentId = dir.id
+    }
+    if (changed) {
+      try {
+        await saveDirectories()
+        saveError.value = null
+      } catch (e) {
+        recordSaveError(`Failed to persist adopted directory path "${relPath}":`, e)
+      }
+    }
+    return parentId ?? undefined
+  }
+
   async function createDirectory(name: string, parentId: string | null = null): Promise<Directory> {
     const now = Date.now()
     const newDir: Directory = {
@@ -368,6 +408,7 @@ export const useDirectoryStore = defineStore('directory', () => {
     saveError,
     saveDirectories,
     restoreLastDirectory,
+    ensureDirectoryPath,
     createDirectory,
     renameDirectory,
     setDirectoryColor,

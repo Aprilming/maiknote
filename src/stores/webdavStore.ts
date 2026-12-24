@@ -11,6 +11,7 @@ import {
   type PendingRemoteSpace,
   type WebdavConfig,
   type WebdavForceMode,
+  type WebdavSyncMode,
   type WebdavSyncReport,
   type WebdavWorkspaceConfig,
 } from '@/types/webdav'
@@ -41,6 +42,8 @@ export const useWebdavStore = defineStore('webdav', () => {
   const hasLocalSyncRoot = computed(() => config.value.localSyncRoot.trim().length > 0)
   /** 总开关已开且已填服务器地址 */
   const isSyncEnabled = computed(() => config.value.enabled && hasServer.value)
+  /** 当前是否为自动同步模式 */
+  const isAutoSync = computed(() => config.value.syncMode === 'auto')
 
   function optionOf(workspaceId: string): WebdavWorkspaceConfig {
     return config.value.workspaces[workspaceId] ?? blankOption()
@@ -59,6 +62,7 @@ export const useWebdavStore = defineStore('webdav', () => {
       config.value = {
         ...emptyWebdavConfig(),
         ...(raw ?? {}),
+        syncMode: raw?.syncMode === 'auto' ? 'auto' : 'manual',
         localSyncRoot: raw?.localSyncRoot?.trim() ?? DEFAULT_LOCAL_SYNC_ROOT,
         workspaces: { ...(raw?.workspaces ?? {}) },
       }
@@ -78,9 +82,16 @@ export const useWebdavStore = defineStore('webdav', () => {
     }
   }
 
-  /** 云平台总开关：开启即自动同步全部空间与全部内容，关闭即停止一切后台同步 */
+  /** 云平台总开关：开启后允许同步，关闭即停止一切同步 */
   async function setMasterEnabled(enabled: boolean): Promise<void> {
     config.value = { ...config.value, enabled }
+    await persist()
+  }
+
+  /** 切换同步方式：manual 手动同步 / auto 自动同步 */
+  async function setSyncMode(syncMode: WebdavSyncMode): Promise<void> {
+    if (config.value.syncMode === syncMode) return
+    config.value = { ...config.value, syncMode }
     await persist()
   }
 
@@ -267,11 +278,13 @@ export const useWebdavStore = defineStore('webdav', () => {
     hasServer,
     hasLocalSyncRoot,
     isSyncEnabled,
+    isAutoSync,
     optionOf,
     defaultRemoteDir,
     initialize,
     persist,
     setMasterEnabled,
+    setSyncMode,
     setServer,
     saveServerConfig,
     setPendingSpaces,

@@ -112,7 +112,7 @@ async function reconcileInner(ws: Workspace, report: WebdavSyncReport): Promise<
 
 function kick(workspaceId: string | null = null): void {
   const store = useWebdavStore()
-  if (!store.isSyncEnabled) return
+  if (!store.isSyncEnabled || !store.isAutoSync) return
   const now = Date.now()
   if (now - lastKickAt < 120 && workspaceId) return
   lastKickAt = now
@@ -121,7 +121,7 @@ function kick(workspaceId: string | null = null): void {
 
 function kickCurrent(): void {
   const store = useWebdavStore()
-  if (!store.isSyncEnabled) return
+  if (!store.isSyncEnabled || !store.isAutoSync) return
   const ws = useWorkspaceStore().current
   kick(ws ? ws.id : null)
 }
@@ -232,7 +232,7 @@ async function syncAll(): Promise<number> {
 
 function scheduleAutoSync(): void {
   const store = useWebdavStore()
-  if (!store.isSyncEnabled) return
+  if (!store.isSyncEnabled || !store.isAutoSync) return
   const ws = useWorkspaceStore().current
   kick(ws ? ws.id : null)
 }
@@ -376,9 +376,9 @@ async function startAutoSync(): Promise<void> {
   }
   pushActiveNote()
 
-  const onFocus = () => { if (store.isSyncEnabled) kick(null) }
-  const onOnline = () => { if (store.isSyncEnabled) kick(null) }
-  const onVisible = () => { if (document.visibilityState === 'visible' && store.isSyncEnabled) kick(null) }
+  const onFocus = () => { if (store.isSyncEnabled && store.isAutoSync) kick(null) }
+  const onOnline = () => { if (store.isSyncEnabled && store.isAutoSync) kick(null) }
+  const onVisible = () => { if (document.visibilityState === 'visible' && store.isSyncEnabled && store.isAutoSync) kick(null) }
   window.addEventListener('focus', onFocus)
   window.addEventListener('online', onOnline)
   document.addEventListener('visibilitychange', onVisible)
@@ -389,7 +389,7 @@ async function startAutoSync(): Promise<void> {
   })
 
   await restoreEngineStatus()
-  if (!store.isSyncEnabled) return
+  if (!store.isSyncEnabled || !store.isAutoSync) return
   kick(null)
 }
 

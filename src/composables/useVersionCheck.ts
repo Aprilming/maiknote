@@ -42,7 +42,7 @@ type DownloadState = 'idle' | 'checking' | 'downloading' | 'installing' | 'done'
 const downloadState = ref<DownloadState>('idle')
 const downloadProgress = ref(0)
 
-// 检查更新（优先直连 GitHub，失败自动回退到加速域名 github.91kfc.vip，均失败则报错）
+// 检查更新（优先直连 GitHub，5s 超时即回退到加速域名 github.91kfc.vip，均失败则报错）
 async function checkForUpdates(): Promise<boolean> {
   downloadState.value = 'checking'
   checkError.value = null
@@ -66,7 +66,8 @@ async function checkForUpdates(): Promise<boolean> {
   }
 }
 
-// 下载并安装更新（直连失败时同样自动回退到 github.91kfc.vip）
+// 下载并安装更新（直连下载首包超时/持续低速时自动熔断并切到 github.91kfc.vip；
+// 切换镜像会再次下发 Started 事件，下面已据此重置 downloaded/downloadProgress，避免进度累加超过 100%）
 async function downloadAndInstall(): Promise<void> {
   let contentLength = 0
   let downloaded = 0

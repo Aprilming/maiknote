@@ -13,10 +13,15 @@ export interface WebdavWorkspaceConfig {
   rotation: number
 }
 
+/** 同步方式：manual 手动同步（默认） / auto 自动同步 */
+export type WebdavSyncMode = 'manual' | 'auto'
+
 export interface WebdavConfig {
   version: number
-  /** 云平台同步总开关：开启后自动同步全部空间与全部内容（类似 iCloud） */
+  /** 云平台同步总开关 */
   enabled: boolean
+  /** 同步方式：manual 手动同步（默认）/ auto 自动同步 */
+  syncMode: WebdavSyncMode
   url: string
   username: string
   insecureTls: boolean
@@ -72,6 +77,7 @@ export function emptyWebdavConfig(): WebdavConfig {
   return {
     version: 2,
     enabled: false,
+    syncMode: 'manual',
     url: '',
     username: '',
     insecureTls: false,

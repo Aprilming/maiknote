@@ -49,6 +49,37 @@
         </button>
       </div>
 
+      <div class="wd-item wd-item-row wd-mode-row">
+        <div class="wd-head wd-head-col">
+          <span class="wd-name">{{ $t('webdav.syncMode') }}</span>
+          <span class="wd-desc">
+            {{ config.syncMode === 'auto' ? $t('webdav.syncModeAutoDesc') : $t('webdav.syncModeManualDesc') }}
+          </span>
+        </div>
+        <div class="wd-segmented" role="radiogroup" :aria-label="$t('webdav.syncMode')">
+          <button
+            class="wd-seg-btn"
+            :class="{ active: config.syncMode === 'manual' }"
+            type="button"
+            role="radio"
+            :aria-checked="config.syncMode === 'manual'"
+            @click="onSyncModeChange('manual')"
+          >
+            {{ $t('webdav.syncModeManual') }}
+          </button>
+          <button
+            class="wd-seg-btn"
+            :class="{ active: config.syncMode === 'auto' }"
+            type="button"
+            role="radio"
+            :aria-checked="config.syncMode === 'auto'"
+            @click="onSyncModeChange('auto')"
+          >
+            {{ $t('webdav.syncModeAuto') }}
+          </button>
+        </div>
+      </div>
+
       <div v-if="store.isSyncEnabled" class="wd-item wd-item-row wd-master-bar">
         <span class="wd-sub">
           {{ $t('webdav.allSpacesCount', { n: workspaceStore.workspaces.length }) }}
@@ -303,7 +334,7 @@ import type { Workspace } from '@/stores/workspaceStore'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useWebdavSync } from '@/composables/useWebdavSync'
-import { type WebdavForceMode } from '@/types/webdav'
+import { type WebdavForceMode, type WebdavSyncMode } from '@/types/webdav'
 
 const { t, locale } = useI18n()
 const store = useWebdavStore()
@@ -429,9 +460,13 @@ async function onMasterToggle() {
     }
   }
   await store.setMasterEnabled(next)
-  if (next && store.hasServer) {
+  if (next && store.hasServer && store.isAutoSync) {
     void sync.syncAll()
   }
+}
+
+async function onSyncModeChange(mode: WebdavSyncMode) {
+  await store.setSyncMode(mode)
 }
 
 async function onPickLocalRoot(enableAndSync: boolean) {
@@ -712,6 +747,44 @@ function lastSyncText(workspaceId: string): string {
 .wd-master-bar {
   padding: 9px 14px;
   background: var(--st-sunken, rgba(0, 0, 0, 0.025));
+}
+
+.wd-mode-row {
+  padding: 10px 14px;
+}
+
+.wd-segmented {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--st-sunken, rgba(0, 0, 0, 0.06));
+  border: 1px solid var(--st-panel-border, rgba(0, 0, 0, 0.06));
+  gap: 2px;
+}
+
+.wd-seg-btn {
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--st-text-dim, #6b7280);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.wd-seg-btn:hover:not(.active) {
+  color: var(--st-text, #1f2937);
+}
+
+.wd-seg-btn.active {
+  background: var(--st-accent, #3b82f6);
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
 .wd-warn-row {
