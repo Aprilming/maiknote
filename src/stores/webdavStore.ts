@@ -36,6 +36,8 @@ export const useWebdavStore = defineStore('webdav', () => {
   const reports = ref<Record<string, WebdavSyncReport>>({})
   const testing = ref(false)
   const testResult = ref('')
+  const testOk = ref(true)
+  const refreshingSpaces = ref(false)
   const pendingSpaces = ref<PendingRemoteSpace[]>([])
 
   const hasServer = computed(() => config.value.url.trim().length > 0)
@@ -185,6 +187,7 @@ export const useWebdavStore = defineStore('webdav', () => {
   }): Promise<string> {
     testing.value = true
     testResult.value = ''
+    testOk.value = true
     try {
       const message = await invoke<string>('webdav_test', {
         url: (override?.url ?? config.value.url).trim(),
@@ -193,13 +196,26 @@ export const useWebdavStore = defineStore('webdav', () => {
         insecureTls: override?.insecureTls ?? config.value.insecureTls,
       })
       testResult.value = message
+      testOk.value = true
       return message
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       testResult.value = message
+      testOk.value = false
       throw e
     } finally {
       testing.value = false
+    }
+  }
+
+  /** 仅刷新云端空间列表（同步全局空间注册表 + 兜底发现未登记的远端空间目录），不同步笔记内容 */
+  async function refreshRemoteSpaces(): Promise<boolean> {
+    await initialize()
+    refreshingSpaces.value = true
+    try {
+      return await invoke<boolean>('sync_engine_refresh_spaces')
+    } finally {
+      refreshingSpaces.value = false
     }
   }
 
@@ -274,6 +290,8 @@ export const useWebdavStore = defineStore('webdav', () => {
     reports,
     testing,
     testResult,
+    testOk,
+    refreshingSpaces,
     pendingSpaces,
     hasServer,
     hasLocalSyncRoot,
@@ -293,6 +311,7 @@ export const useWebdavStore = defineStore('webdav', () => {
     setOption,
     setRemoteDir,
     testConnection,
+    refreshRemoteSpaces,
     syncWorkspace,
     syncAllWorkspaces,
     forceSync,

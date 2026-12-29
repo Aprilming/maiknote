@@ -202,6 +202,18 @@ async function stopSync(): Promise<void> {
   stopping.value = false
 }
 
+/** 仅刷新云端工作空间列表（轻量同步注册表 + 兜底发现未登记目录），不拉取笔记内容 */
+async function refreshRemoteSpaces(): Promise<boolean> {
+  const store = useWebdavStore()
+  const wsStore = useWorkspaceStore()
+  await store.initialize()
+  if (!store.isSyncEnabled) return false
+  const changed = await store.refreshRemoteSpaces()
+  await wsStore.initialize(true)
+  await store.initialize(true)
+  return changed
+}
+
 /** 同步全部空间（先同步云端空间注册表，再同步所有空间的内容） */
 async function syncAll(): Promise<number> {
   const store = useWebdavStore()
@@ -439,6 +451,7 @@ export function useWebdavSync() {
     syncSpace,
     forceSpace,
     syncAll,
+    refreshRemoteSpaces,
     currentNoteRelPath,
   }
 }

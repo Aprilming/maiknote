@@ -48,6 +48,10 @@ struct WorkspaceMarker {
     workspace_id: String,
     #[serde(default)]
     created_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    remote_dir: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
 }
 
 fn state_format() -> u32 {
@@ -56,7 +60,13 @@ fn state_format() -> u32 {
 
 impl Default for WorkspaceMarker {
     fn default() -> Self {
-        Self { format: STATE_FORMAT, workspace_id: String::new(), created_at: 0 }
+        Self {
+            format: STATE_FORMAT,
+            workspace_id: String::new(),
+            created_at: 0,
+            remote_dir: String::new(),
+            name: String::new(),
+        }
     }
 }
 
@@ -537,7 +547,7 @@ fn remove_local_key(rt: &RuntimeWorkspace, key: &str, state: &mut LocalState, lo
 // 远端读写
 // ============================================================
 
-async fn ensure_marker(dav: &Dav, state_rel: &str) -> Result<WorkspaceMarker, String> {
+async fn ensure_marker(dav: &Dav, state_rel: &str, remote_dir: &str, name: &str) -> Result<WorkspaceMarker, String> {
     let rel = format!("{state_rel}/workspace.json");
     if let Some(bytes) = dav.get_optional(&rel).await? {
         if let Ok(m) = serde_json::from_slice::<WorkspaceMarker>(&bytes) {
@@ -551,6 +561,8 @@ async fn ensure_marker(dav: &Dav, state_rel: &str) -> Result<WorkspaceMarker, St
         format: STATE_FORMAT,
         workspace_id: format!("ws-{}", random_hex(8)),
         created_at: webdav::now_ms(),
+        remote_dir: remote_dir.to_string(),
+        name: name.to_string(),
     };
     let body = serde_json::to_vec_pretty(&marker).map_err(|e| e.to_string())?;
     // 两台设备同时首次建空间时，以第一次落盘成功的为准
@@ -1620,7 +1632,7 @@ async fn sync_space(
     }
 
     if manual { emit_progress(app, &rt.id, "scan", 0, 0, "检查云端空间"); }
-    let marker = ensure_marker(&dav, &state_rel).await?;
+    let marker = ensure_marker(&dav, &state_rel, &rt.remote_dir, &rt.name).await?;
     if state.workspace_id != marker.workspace_id {
         if !state.workspace_id.is_empty() {
             state.base.clear();
@@ -2510,6 +2522,187 @@ fn write_workspace_file_doc(app: &AppHandle, doc: &WorkspaceFileDoc) -> Result<(
     write_file_atomic(&path, &bytes)
 }
 
+async fn peek_state_top_names(dav: &Dav, state_id: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let dev_rel = format!("{REMOTE_SYNC_ROOT}/state/{state_id}/devices");
+    let Ok(Some(entries)) = dav.propfind_opt(&dev_rel, "1").await else { return names; };
+    let mut latest: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        let Some(name) = e.rel.rsplit('/').next() else { continue; };
+        let Some((dev, rev)) = parse_dev_filename(name) else { continue; };
+        match latest.get(&dev) {
+            Some((cur, _)) if *cur >= rev => {}
+            _ => { latest.insert(dev, (rev, name.to_string())); }
+        }
+    }
+    for (_dev, (_rev, file)) in latest {
+        let Ok(Some(bytes)) = dav.get_optional(&format!("{dev_rel}/{file}")).await else { continue; };
+        let Ok(m) = serde_json::from_slice::<DeviceManifest>(&bytes) else { continue; };
+        for (key, entry) in m.entries {
+            if !entry.is_live() {
+                continue;
+            }
+            if let Some(rel) = key.strip_prefix("c/") {
+                if let Some(top) = rel.split('/').next() {
+                    if !top.is_empty() {
+                        names.insert(top.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// 扫描 MaikNote/ 一级目录，兜底发现「文件已传上云端但尚未登记进 _sync/registry」的空间
+/// （例如旧版本在手动模式下只点过单个空间的「立即同步」）。
+/// 已存在于注册表（含已删除墓碑）、基准或本机的目录不会重复发现。
+async fn discover_unregistered_remote_spaces(
+    dav: &Dav,
+    known_dirs_lower: &BTreeSet<String>,
+    known_ids_safe: &BTreeSet<String>,
+    device_id: &str,
+    clock: u64,
+) -> Vec<(String, SpaceRecord)> {
+    let Ok(Some(root_entries)) = dav.propfind_opt("MaikNote", "1").await else {
+        return Vec::new();
+    };
+    let mut unregistered_dirs: Vec<(String, String)> = Vec::new();
+    for e in root_entries {
+        if !e.is_dir {
+            continue;
+        }
+        let rel = e.rel.trim_matches('/');
+        let Some(dir_name) = rel.strip_prefix("MaikNote/") else { continue; };
+        if dir_name.is_empty()
+            || dir_name.contains('/')
+            || dir_name == "_sync"
+            || dir_name.starts_with('.')
+            || dir_name == "默认空间"
+        {
+            continue;
+        }
+        let remote_dir = format!("MaikNote/{dir_name}");
+        if known_dirs_lower.contains(&remote_dir.to_lowercase()) {
+            continue;
+        }
+        unregistered_dirs.push((dir_name.to_string(), remote_dir));
+    }
+    if unregistered_dirs.is_empty() {
+        return Vec::new();
+    }
+
+    // 读取 MaikNote/_sync/state/ 下尚未登记的 workspaceId，尽量还原原始 ID，避免另一台设备同步时产生重复空间
+    let mut pool: Vec<(String, String)> = Vec::new(); // (state_id, marker_remote_dir)
+    if let Ok(Some(state_entries)) = dav.propfind_opt(&format!("{REMOTE_SYNC_ROOT}/state"), "1").await {
+        for e in state_entries {
+            if !e.is_dir {
+                continue;
+            }
+            let rel = e.rel.trim_matches('/');
+            let prefix = format!("{REMOTE_SYNC_ROOT}/state/");
+            let Some(state_id) = rel.strip_prefix(&prefix) else { continue; };
+            if state_id.is_empty() || state_id.contains('/') || state_id == "icloud" || known_ids_safe.contains(state_id) {
+                continue;
+            }
+            let marker_rel = format!("{REMOTE_SYNC_ROOT}/state/{state_id}/workspace.json");
+            let marker_dir = dav
+                .get_optional(&marker_rel)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice::<WorkspaceMarker>(&b).ok())
+                .map(|m| m.remote_dir)
+                .unwrap_or_default();
+            pool.push((state_id.to_string(), marker_dir));
+        }
+    }
+
+    let mut matched: Vec<(String, String, String)> = Vec::new(); // (ws_id, dir_name, remote_dir)
+    let mut unmatched_dirs: Vec<(String, String)> = Vec::new();
+
+    // 第一轮：优先按 workspace.json 里的 remoteDir 精确匹配
+    for (dir_name, remote_dir) in unregistered_dirs {
+        if let Some(pos) = pool.iter().position(|(_, md)| !md.is_empty() && md.eq_ignore_ascii_case(&remote_dir)) {
+            let (state_id, _) = pool.remove(pos);
+            matched.push((state_id, dir_name, remote_dir));
+        } else {
+            unmatched_dirs.push((dir_name, remote_dir));
+        }
+    }
+
+    // 第二轮：兼容旧 workspace.json（无 remoteDir）：若唯一对应则直接配对，否则按清单顶层文件名重叠度匹配
+    if !unmatched_dirs.is_empty() && !pool.is_empty() {
+        if unmatched_dirs.len() == 1 && pool.len() == 1 {
+            let (dir_name, remote_dir) = unmatched_dirs.remove(0);
+            let (state_id, _) = pool.remove(0);
+            matched.push((state_id, dir_name, remote_dir));
+        } else {
+            let mut state_tops: Vec<(String, BTreeSet<String>)> = Vec::new();
+            for (state_id, _) in pool.drain(..) {
+                let tops = peek_state_top_names(dav, &state_id).await;
+                state_tops.push((state_id, tops));
+            }
+            let mut still_unmatched = Vec::new();
+            for (dir_name, remote_dir) in unmatched_dirs {
+                let mut dir_tops = BTreeSet::new();
+                if let Ok(Some(items)) = dav.propfind_opt(&remote_dir, "1").await {
+                    let prefix = format!("{remote_dir}/");
+                    for it in items {
+                        let r = it.rel.trim_matches('/');
+                        if let Some(child) = r.strip_prefix(&prefix) {
+                            if !child.is_empty() && !child.contains('/') {
+                                dir_tops.insert(child.to_string());
+                            }
+                        }
+                    }
+                }
+                let best = state_tops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, tops))| (i, tops.intersection(&dir_tops).count()))
+                    .filter(|(_, overlap)| *overlap > 0)
+                    .max_by_key(|(_, overlap)| *overlap);
+                if let Some((idx, _)) = best {
+                    let (state_id, _) = state_tops.remove(idx);
+                    matched.push((state_id, dir_name, remote_dir));
+                } else {
+                    still_unmatched.push((dir_name, remote_dir));
+                }
+            }
+            unmatched_dirs = still_unmatched;
+        }
+    }
+
+    // 第三轮：远端纯手工建的目录（没有对应 _sync/state），生成稳定 ID
+    for (dir_name, remote_dir) in unmatched_dirs {
+        let digest = sha256_hex(remote_dir.to_lowercase().as_bytes());
+        let id = format!("ws_dav_{}", &digest[..12]);
+        matched.push((id, dir_name, remote_dir));
+    }
+
+    matched
+        .into_iter()
+        .map(|(id, name, remote_dir)| {
+            (
+                id,
+                SpaceRecord {
+                    state: "live".to_string(),
+                    name,
+                    kind: "custom".to_string(),
+                    remote_dir,
+                    created_at: clock,
+                    updated_at: clock,
+                    device: device_id.to_string(),
+                },
+            )
+        })
+        .collect()
+}
+
 async fn sync_registry(app: &AppHandle, pending_spaces: &PendingSpacesMap) -> Result<bool, String> {
     let mut cfg = webdav::load_config_from_disk(app);
     if !cfg.enabled || cfg.url.trim().is_empty() {
@@ -2562,7 +2755,42 @@ async fn sync_registry(app: &AppHandle, pending_spaces: &PendingSpacesMap) -> Re
         });
     }
 
+    let mut known_dirs_lower: BTreeSet<String> = BTreeSet::new();
+    known_dirs_lower.insert(DEFAULT_ICLOUD_REMOTE_DIR.to_lowercase());
+    let mut known_ids_safe: BTreeSet<String> = BTreeSet::new();
+    for (id, rec) in &fetched.merged {
+        known_ids_safe.insert(safe_ws_id(id));
+        if !rec.remote_dir.trim().is_empty() {
+            known_dirs_lower.insert(rec.remote_dir.trim().to_lowercase());
+        }
+    }
+    for (id, rec) in &state.base {
+        known_ids_safe.insert(safe_ws_id(id));
+        if !rec.remote_dir.trim().is_empty() {
+            known_dirs_lower.insert(rec.remote_dir.trim().to_lowercase());
+        }
+    }
+    for (id, loc) in &local {
+        known_ids_safe.insert(safe_ws_id(id));
+        if !loc.configured_remote_dir.trim().is_empty() {
+            known_dirs_lower.insert(loc.configured_remote_dir.trim().to_lowercase());
+        } else if loc.kind == "custom" {
+            known_dirs_lower.insert(format!("maiknote/{}", safe_space_dir_name(&loc.name).to_lowercase()));
+        }
+    }
+
     let candidate_clock = state.clock.max(remote_max).max(webdav::now_ms()) + 1;
+    let discovered = discover_unregistered_remote_spaces(
+        &dav,
+        &known_dirs_lower,
+        &known_ids_safe,
+        &device_id,
+        candidate_clock,
+    ).await;
+    for (id, rec) in discovered {
+        fetched.merged.entry(id).or_insert(rec);
+    }
+
     let mut res = reconcile_registry(&state.base, &local, &fetched.merged, candidate_clock, &device_id);
     if let Some(c) = res.used_clock {
         state.clock = state.clock.max(c);
@@ -2796,6 +3024,7 @@ fn runtime_for(app: &AppHandle, ws_id: &str) -> Result<RuntimeWorkspace, String>
 enum Msg {
     Kick(Option<String>),
     Reload,
+    RefreshSpaces { reply: oneshot::Sender<Result<bool, String>> },
     SyncNow { workspace_id: String, reply: oneshot::Sender<Result<SyncReport, String>> },
     SyncAll { reply: oneshot::Sender<Result<Vec<SyncReport>, String>> },
     Force { workspace_id: String, mode: String, reply: oneshot::Sender<Result<SyncReport, String>> },
@@ -2908,20 +3137,51 @@ fn spawn_manual(
     status: StatusMap,
     active: ActiveMap,
     locks: LockMap,
+    pending_spaces: PendingSpacesMap,
     reply: oneshot::Sender<Result<SyncReport, String>>,
 ) {
     tauri::async_runtime::spawn(async move {
-        let lock = get_lock(&locks, &ws_id);
-        let guard = lock.lock_owned().await;
         let result = async {
             let cfg = webdav::load_config_from_disk(&app);
             if !cfg.enabled {
                 return Err("请先打开云同步总开关".to_string());
             }
+            if cfg.url.trim().is_empty() {
+                return Err("请先配置 WebDAV 服务器地址".to_string());
+            }
+            {
+                let reg_lock = get_lock(&locks, "__registry__");
+                let _reg_guard = reg_lock.lock_owned().await;
+                sync_registry(&app, &pending_spaces).await?;
+            }
+            let lock = get_lock(&locks, &ws_id);
+            let _guard = lock.lock_owned().await;
             let rt = runtime_for(&app, &ws_id)?;
             execute_workspace(&app, rt, mode, manual, &status, &active).await
         }.await;
-        drop(guard);
+        let _ = reply.send(result);
+    });
+}
+
+fn spawn_refresh_spaces(
+    app: AppHandle,
+    locks: LockMap,
+    pending_spaces: PendingSpacesMap,
+    reply: oneshot::Sender<Result<bool, String>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            let cfg = webdav::load_config_from_disk(&app);
+            if !cfg.enabled {
+                return Err("请先打开云同步总开关".to_string());
+            }
+            if cfg.url.trim().is_empty() {
+                return Err("请先配置 WebDAV 服务器地址".to_string());
+            }
+            let reg_lock = get_lock(&locks, "__registry__");
+            let _reg_guard = reg_lock.lock_owned().await;
+            sync_registry(&app, &pending_spaces).await
+        }.await;
         let _ = reply.send(result);
     });
 }
@@ -2946,7 +3206,7 @@ fn spawn_sync_all(
             {
                 let reg_lock = get_lock(&locks, "__registry__");
                 let _reg_guard = reg_lock.lock_owned().await;
-                let _ = sync_registry(&app, &pending_spaces).await;
+                sync_registry(&app, &pending_spaces).await?;
             }
             let rts = load_runtime_workspaces(&app, false)?;
             let mut reports = Vec::new();
@@ -3042,14 +3302,17 @@ async fn engine_loop(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Msg>, statu
                     local_seen.clear();
                 }
                 Some(Msg::Kick(_)) => {}
+                Some(Msg::RefreshSpaces { reply }) => {
+                    spawn_refresh_spaces(app.clone(), locks.clone(), pending_spaces.clone(), reply);
+                }
                 Some(Msg::SyncNow { workspace_id, reply }) => {
-                    spawn_manual(app.clone(), workspace_id, None, true, status.clone(), active.clone(), locks.clone(), reply);
+                    spawn_manual(app.clone(), workspace_id, None, true, status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                 }
                 Some(Msg::SyncAll { reply }) => {
                     spawn_sync_all(app.clone(), status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                 }
                 Some(Msg::Force { workspace_id, mode, reply }) => {
-                    spawn_manual(app.clone(), workspace_id, Some(mode), true, status.clone(), active.clone(), locks.clone(), reply);
+                    spawn_manual(app.clone(), workspace_id, Some(mode), true, status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                 }
                 None => break,
             }
@@ -3079,14 +3342,17 @@ async fn engine_loop(app: AppHandle, mut rx: mpsc::UnboundedReceiver<Msg>, statu
                         }
                     }
                     Some(Msg::Reload) => { sig.clear(); next_poll = Instant::now(); next_local = Instant::now(); local_seen.clear(); }
+                    Some(Msg::RefreshSpaces { reply }) => {
+                        spawn_refresh_spaces(app.clone(), locks.clone(), pending_spaces.clone(), reply);
+                    }
                     Some(Msg::SyncNow { workspace_id, reply }) => {
-                        spawn_manual(app.clone(), workspace_id, None, true, status.clone(), active.clone(), locks.clone(), reply);
+                        spawn_manual(app.clone(), workspace_id, None, true, status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                     }
                     Some(Msg::SyncAll { reply }) => {
                         spawn_sync_all(app.clone(), status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                     }
                     Some(Msg::Force { workspace_id, mode, reply }) => {
-                        spawn_manual(app.clone(), workspace_id, Some(mode), true, status.clone(), active.clone(), locks.clone(), reply);
+                        spawn_manual(app.clone(), workspace_id, Some(mode), true, status.clone(), active.clone(), locks.clone(), pending_spaces.clone(), reply);
                     }
                     None => break,
                 }
@@ -3200,6 +3466,15 @@ pub fn sync_engine_status() -> Result<Vec<SyncStatusPayload>, String> {
 pub fn sync_engine_pending_spaces() -> Result<Vec<PendingRemoteSpace>, String> {
     let e = engine()?;
     Ok(e.pending_spaces.lock().unwrap().clone())
+}
+
+#[tauri::command]
+pub async fn sync_engine_refresh_spaces(app: AppHandle) -> Result<bool, String> {
+    let e = engine()?;
+    let (tx, rx) = oneshot::channel();
+    e.tx.send(Msg::RefreshSpaces { reply: tx }).map_err(|_| "同步引擎已停止".to_string())?;
+    let _ = app;
+    rx.await.map_err(|_| "刷新云端空间被中断".to_string())?
 }
 
 #[tauri::command]

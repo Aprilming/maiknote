@@ -244,7 +244,21 @@
     <div class="wd-group">
       <div class="wd-group-head">
         <span class="wd-group-label">{{ $t('webdav.groupSpaces') }}</span>
-        <span class="wd-sub">{{ $t('webdav.allSpacesCount', { n: workspaceStore.workspaces.length }) }}</span>
+        <div class="wd-group-head-right">
+          <span v-if="refreshSpacesError" class="wd-error">{{ refreshSpacesError }}</span>
+          <span class="wd-sub">{{ $t('webdav.allSpacesCount', { n: workspaceStore.workspaces.length }) }}</span>
+          <button
+            v-if="store.isSyncEnabled"
+            class="wd-btn wd-btn-xs"
+            type="button"
+            :title="$t('webdav.refreshSpacesTitle')"
+            :disabled="store.refreshingSpaces || sync.running.value"
+            @click="onRefreshSpaces"
+          >
+            <i class="i-mdi-refresh" :class="{ 'animate-spin': store.refreshingSpaces }" />
+            {{ store.refreshingSpaces ? $t('webdav.refreshingSpaces') : $t('webdav.refreshSpaces') }}
+          </button>
+        </div>
       </div>
       <div class="wd-panel">
         <div v-for="ws in workspaceStore.workspaces" :key="ws.id" class="wd-space">
@@ -387,11 +401,12 @@ const workspaceStore = useWorkspaceStore()
 const sync = useWebdavSync()
 
 const config = computed(() => store.config)
-const testFailed = computed(() => !!store.testResult && !store.testResult.includes(t('webdav.testOk')))
+const testFailed = computed(() => !!store.testResult && !store.testOk)
 const expandedAdvanced = ref<string | null>(null)
 const showPolicy = ref(false)
 const localRootError = ref('')
 const needRootNotice = ref('')
+const refreshSpacesError = ref('')
 
 // 悬浮提示
 const wdTip = ref({ visible: false, text: '', left: 0, top: 0 })
@@ -486,6 +501,9 @@ onMounted(async () => {
     syncDraftFromStore()
   }
   void sync.initProgressListener()
+  if (store.isSyncEnabled && !store.refreshingSpaces) {
+    void sync.refreshRemoteSpaces().catch(() => {})
+  }
 })
 
 onUnmounted(() => {
@@ -607,7 +625,17 @@ async function onSyncOne(ws: Workspace) {
 }
 
 async function onSyncAll() {
+  refreshSpacesError.value = ''
   await sync.syncAll()
+}
+
+async function onRefreshSpaces() {
+  refreshSpacesError.value = ''
+  try {
+    await sync.refreshRemoteSpaces()
+  } catch (e) {
+    refreshSpacesError.value = e instanceof Error ? e.message : String(e)
+  }
 }
 
 function toggleAdvanced(workspaceId: string) {
@@ -700,7 +728,14 @@ function lastSyncText(workspaceId: string): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 4px;
+}
+
+.wd-group-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .wd-group-label {

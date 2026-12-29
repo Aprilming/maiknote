@@ -2913,6 +2913,7 @@ pub fn run() {
             sync_engine::sync_engine_set_active,
             sync_engine::sync_engine_status,
             sync_engine::sync_engine_pending_spaces,
+            sync_engine::sync_engine_refresh_spaces,
             sync_engine::sync_engine_sync_now,
             sync_engine::sync_engine_sync_all,
             sync_engine::sync_engine_force,

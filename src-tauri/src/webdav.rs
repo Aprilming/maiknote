@@ -1659,8 +1659,27 @@ pub async fn webdav_test(
 ) -> Result<String, String> {
     let dav = Dav::new(&url, &username, &password, insecure_tls)?;
     let entries = dav.propfind("", "1").await?;
-    let dirs = entries.iter().filter(|e| e.is_dir).count();
-    let files = entries.len().saturating_sub(dirs);
+    let children: Vec<&DavEntry> = entries.iter().filter(|e| !e.rel.trim_matches('/').is_empty()).collect();
+    let dirs = children.iter().filter(|e| e.is_dir).count();
+    let files = children.len().saturating_sub(dirs);
+    if let Ok(Some(mn_entries)) = dav.propfind_opt("MaikNote", "1").await {
+        let spaces = mn_entries
+            .iter()
+            .filter(|e| {
+                if !e.is_dir {
+                    return false;
+                }
+                let rel = e.rel.trim_matches('/');
+                match rel.strip_prefix("MaikNote/") {
+                    Some(name) => !name.is_empty() && !name.contains('/') && name != "_sync" && !name.starts_with('.'),
+                    None => false,
+                }
+            })
+            .count();
+        if spaces > 0 {
+            return Ok(format!("已连上：云端发现 {spaces} 个工作空间"));
+        }
+    }
     Ok(format!("已连上：根目录有 {dirs} 个文件夹、{files} 个文件"))
 }
 
