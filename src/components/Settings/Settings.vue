@@ -3,7 +3,7 @@ import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
-import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel } from '@/stores/settingStore'
+import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel, type UpdateCheckFrequency } from '@/stores/settingStore'
 import { useNoteStore } from '@/stores/noteStore'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { editorStylePresets } from '@/composables/editorStylePresets'
@@ -21,6 +21,7 @@ import { presetsOfStyle, type NoteLogoStyle } from '@/utils/noteLogoPresets'
 import { syncAppIcon, appIconReport, appIconError } from '@/composables/useAppIcon'
 import { useTheme } from '@/composables/useTheme'
 import { noteColorOptionsFor } from '@/utils/noteColors'
+import { SIDEBAR_LIGHT_PRESETS, SIDEBAR_DARK_PRESETS, isCustomSidebarColor } from '@/utils/sidebarColors'
 
 // 安全获取 Tauri 窗口
 const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window)
@@ -126,6 +127,8 @@ const templateIcons = ['i-mdi-auto-fix', 'i-mdi-playlist-check', 'i-mdi-creation
 const noteBgColors = computed(() => noteColorOptionsFor(currentTheme.value))
 /** 贴边小白条的预设颜色（白 / 浅灰 / 蓝 / 深灰），其余走自定义取色器 */
 const edgeStripPresets = ['#ffffff', '#c8ccd4', '#3b82f6', '#1f2329']
+const sidebarLightPresets = SIDEBAR_LIGHT_PRESETS
+const sidebarDarkPresets = SIDEBAR_DARK_PRESETS
 const defaultNoteBgName = computed(() => {
   const color = settingStore.settings.defaultNoteBackgroundColor
   if (!color) return t('colorPicker.default')
@@ -262,6 +265,13 @@ const edgePositionOptions = computed(() => [
   { value: 'right' as const, label: t('settings.edgePosRight') },
   { value: 'top' as const, label: t('settings.edgePosTop') },
   { value: 'bottom' as const, label: t('settings.edgePosBottom') },
+])
+
+/** 自动检查更新频率选项（1天 / 7天 / 永不） */
+const updateCheckFrequencyOptions = computed((): Array<{ value: UpdateCheckFrequency; label: string }> => [
+  { value: 'daily', label: t('settings.updateFreqDaily') },
+  { value: 'weekly', label: t('settings.updateFreqWeekly') },
+  { value: 'never', label: t('settings.updateFreqNever') },
 ])
 
 // ---------------- 钉在桌面的笔记卡片 ----------------
@@ -537,6 +547,9 @@ const searchItems = computed(() => {
     { id: 'fileTreePinnedSection', category: 'sidebar', labelKey: 'settings.fileTreePinnedSection', descKey: 'settings.fileTreePinnedSectionDesc' },
     { id: 'pathClickAction', category: 'sidebar', labelKey: 'settings.pathClickAction', descKey: 'settings.pathClickActionDesc' },
     { id: 'fileTreeFontSize', category: 'sidebar', labelKey: 'settings.fileTreeFontSize', descKey: 'settings.fileTreeFontSizeDesc' },
+    { id: 'sidebarFollowNoteColor', category: 'sidebar', labelKey: 'settings.sidebarFollowNoteColor', descKey: 'settings.sidebarFollowNoteColorDesc' },
+    { id: 'sidebarColorLight', category: 'sidebar', labelKey: 'settings.sidebarColorLight', descKey: 'settings.sidebarColorLightDesc' },
+    { id: 'sidebarColorDark', category: 'sidebar', labelKey: 'settings.sidebarColorDark', descKey: 'settings.sidebarColorDarkDesc' },
     { id: 'edgeEnabled', category: 'sidebar', labelKey: 'settings.edgePanelEnable', descKey: 'settings.edgeEnabledDesc' },
     { id: 'edgePosition', category: 'sidebar', labelKey: 'settings.edgePositionShort', descKey: 'settings.edgePositionDesc' },
     { id: 'edgeHoverShow', category: 'sidebar', labelKey: 'settings.edgeHoverShow', descKey: 'settings.edgeHoverShowDesc' },
@@ -573,6 +586,7 @@ const searchItems = computed(() => {
     { id: 'shortcut-pinOffBehavior', category: 'shortcuts', labelKey: 'settings.pinOffBehavior', descKey: 'settings.pinOffBehaviorDesc' },
 
     { id: 'checkUpdate', category: 'about', labelKey: 'settings.checkUpdate' },
+    { id: 'updateCheckFrequency', category: 'about', labelKey: 'settings.updateCheckFrequency', descKey: 'settings.updateCheckFrequencyDesc' },
     { id: 'userGuide', category: 'about', labelKey: 'settings.userGuide' },
     { id: 'versionTags', category: 'about', labelKey: 'settings.versionTags' },
     { id: 'privacyTitle', category: 'about', labelKey: 'settings.privacyTitle' },
@@ -1175,7 +1189,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
 
       <!-- 右侧主内容 -->
       <main class="settings-main">
-        <header class="main-head">
+        <header class="main-head" @mousedown="startDrag">
           <h1 class="main-title">{{ panelTitle }}</h1>
           <span class="main-sub">{{ panelSub }}</span>
         </header>
@@ -1941,6 +1955,123 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                       <span class="slider-val">{{ settingStore.settings.fileTreeFontSize }}px</span>
                     </div>
                   </div>
+
+                  <div class="row" data-setting-id="sidebarFollowNoteColor">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.sidebarFollowNoteColor') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.sidebarFollowNoteColorDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <button
+                      class="switch"
+                      :class="{ on: settingStore.settings.sidebarFollowNoteColor }"
+                      type="button"
+                      role="switch"
+                      :aria-checked="settingStore.settings.sidebarFollowNoteColor"
+                      @click="settingStore.updateSettings('sidebarFollowNoteColor', !settingStore.settings.sidebarFollowNoteColor)"
+                    >
+                      <span class="switch-knob"></span>
+                    </button>
+                  </div>
+
+                  <div class="row" data-setting-id="sidebarColorLight">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.sidebarColorLight') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.sidebarColorLightDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                      <span class="row-value">
+                        {{ settingStore.settings.sidebarColorLight ? settingStore.settings.sidebarColorLight.toUpperCase() : $t('colorPicker.default') }}
+                      </span>
+                    </div>
+                    <div class="note-bg-grid">
+                      <button
+                        class="note-bg-chip note-bg-chip-none"
+                        :class="{ active: !settingStore.settings.sidebarColorLight }"
+                        type="button"
+                        :title="$t('colorPicker.default')"
+                        @click="settingStore.updateSettings('sidebarColorLight', '')"
+                      >
+                        <i class="i-mdi-close"></i>
+                      </button>
+                      <button
+                        v-for="color in sidebarLightPresets"
+                        :key="color"
+                        class="note-bg-chip"
+                        :class="{ active: settingStore.settings.sidebarColorLight.toLowerCase() === color.toLowerCase() }"
+                        type="button"
+                        :style="{ background: color }"
+                        :title="color.toUpperCase()"
+                        @click="settingStore.updateSettings('sidebarColorLight', color)"
+                      ></button>
+                      <label
+                        class="note-bg-chip note-bg-chip-custom"
+                        :class="{ active: isCustomSidebarColor(settingStore.settings.sidebarColorLight, sidebarLightPresets) }"
+                        :title="$t('colorPicker.customColor')"
+                      >
+                        <i class="i-mdi-palette-outline"></i>
+                        <input
+                          type="color"
+                          class="note-bg-input"
+                          :value="settingStore.settings.sidebarColorLight || '#f5f6f8'"
+                          @input="settingStore.updateSettings('sidebarColorLight', ($event.target as HTMLInputElement).value)"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="row" data-setting-id="sidebarColorDark">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.sidebarColorDark') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.sidebarColorDarkDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                      <span class="row-value">
+                        {{ settingStore.settings.sidebarColorDark ? settingStore.settings.sidebarColorDark.toUpperCase() : $t('colorPicker.default') }}
+                      </span>
+                    </div>
+                    <div class="note-bg-grid">
+                      <button
+                        class="note-bg-chip note-bg-chip-none"
+                        :class="{ active: !settingStore.settings.sidebarColorDark }"
+                        type="button"
+                        :title="$t('colorPicker.default')"
+                        @click="settingStore.updateSettings('sidebarColorDark', '')"
+                      >
+                        <i class="i-mdi-close"></i>
+                      </button>
+                      <button
+                        v-for="color in sidebarDarkPresets"
+                        :key="color"
+                        class="note-bg-chip"
+                        :class="{ active: settingStore.settings.sidebarColorDark.toLowerCase() === color.toLowerCase() }"
+                        type="button"
+                        :style="{ background: color }"
+                        :title="color.toUpperCase()"
+                        @click="settingStore.updateSettings('sidebarColorDark', color)"
+                      ></button>
+                      <label
+                        class="note-bg-chip note-bg-chip-custom"
+                        :class="{ active: isCustomSidebarColor(settingStore.settings.sidebarColorDark, sidebarDarkPresets) }"
+                        :title="$t('colorPicker.customColor')"
+                      >
+                        <i class="i-mdi-palette-outline"></i>
+                        <input
+                          type="color"
+                          class="note-bg-input"
+                          :value="settingStore.settings.sidebarColorDark || '#25262b'"
+                          @input="settingStore.updateSettings('sidebarColorDark', ($event.target as HTMLInputElement).value)"
+                        />
+                      </label>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -2620,6 +2751,27 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     </div>
                   </div>
 
+                  <div class="row" data-setting-id="updateCheckFrequency">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.updateCheckFrequency') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.updateCheckFrequencyDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <div class="seg" role="radiogroup" :aria-label="$t('settings.updateCheckFrequency')">
+                      <button
+                        v-for="opt in updateCheckFrequencyOptions"
+                        :key="opt.value"
+                        class="seg-btn"
+                        :class="{ active: settingStore.settings.updateCheckFrequency === opt.value }"
+                        type="button"
+                        @click="settingStore.updateSettings('updateCheckFrequency', opt.value)"
+                      >{{ opt.label }}</button>
+                    </div>
+                  </div>
+
                   <div class="row" data-setting-id="userGuide">
                     <div class="row-left">
                       <span class="row-title">{{ $t('settings.userGuide') }}</span>
@@ -3023,6 +3175,8 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
   gap: 12px;
   padding: 18px 24px 12px;
   flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .main-title {

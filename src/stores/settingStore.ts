@@ -10,6 +10,7 @@ import {
   type NoteLogoStyle,
 } from '@/utils/noteLogoPresets'
 import { clampTabSize } from '@/components/Editor/tabInsert'
+import { normalizeHexColor } from '@/utils/noteColorTheme'
 import {
   SECRET_AI_KEY,
   SECRET_BAIDU_KEY,
@@ -99,6 +100,14 @@ export type TreeOrder = 'folders' | 'files'
 /** 桌面笔记卡片的窗口层级：浮在最上层 / 普通图层 / 贴在桌面（桌面图标之上、应用窗口之下） */
 export type DesktopNoteLevel = 'top' | 'normal' | 'desktop'
 
+/** 自动检查更新频率：daily=1天 / weekly=7天 / never=永不（仅手动） */
+export type UpdateCheckFrequency = 'daily' | 'weekly' | 'never'
+
+function normalizeUpdateCheckFrequency(value: unknown): UpdateCheckFrequency {
+  if (value === 'daily' || value === 'weekly' || value === 'never') return value
+  return 'daily'
+}
+
 
 /** 兼容老版本 localStorage：曾经是 boolean（浮在最上层），也可能是缺失/脏值 */
 function normalizeDesktopNoteLevel(parsed: Partial<AppSettings> & { desktopNoteOnTop?: unknown }): DesktopNoteLevel {
@@ -136,6 +145,14 @@ function clampFileTreeFontSize(size: unknown): number {
   const value = Number(size)
   if (!Number.isFinite(value)) return FILE_TREE_FONT_SIZE_DEFAULT
   return Math.min(FILE_TREE_FONT_SIZE_MAX, Math.max(FILE_TREE_FONT_SIZE_MIN, Math.round(value * 2) / 2))
+}
+
+/** 可选的自定义颜色：空字符串表示使用默认色，合法 hex 规范化为 #rrggbb */
+function normalizeOptionalHexColor(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  return normalizeHexColor(trimmed) ?? ''
 }
 
 /** IP 助手默认的出口 IP 查询地址（通用设置里的「恢复默认」也回落到这里） */
@@ -176,6 +193,9 @@ export interface AppSettings {
   desktopNoteBounds: Record<string, { x: number; y: number; width: number; height: number }> // 桌面卡片的位置尺寸
   fileTreePinnedSection: boolean // 文件树里是否显示「收藏笔记」大类
   fileTreeFontSize: number // 文件树字号（px），11–18
+  sidebarColorLight: string // 亮色主题下笔记侧边栏自定义背景色（空字符串=默认）
+  sidebarColorDark: string // 暗色主题下笔记侧边栏自定义背景色（空字符串=默认）
+  sidebarFollowNoteColor: boolean // 侧边栏背景色是否跟随当前笔记背景色
   noteLogoStyle: NoteLogoStyle // 笔记 Logo 风格：standard=标准圆角方块 / meego=MeeGo·N9 拟物
   noteLogoVariant: string // 笔记 Logo 配色预设 id
   ipApiUrl: string // IP 助手的出口 IP 查询地址，留空即用默认
@@ -192,6 +212,7 @@ export interface AppSettings {
   trayIconEnabled: boolean // 菜单栏图标：关掉后窗口只能靠快捷键唤回
   autoSaveInterval: number // milliseconds
   autoDeleteDays: number // 0 = disabled
+  updateCheckFrequency: UpdateCheckFrequency // 自动检查更新频率：1天 / 7天 / 永不（手动）
   shortcuts: ShortcutSettings
   pinShortcutScope: ShortcutScope // 置顶快捷键作用范围
   pinOffBehavior: PinOffBehavior // 取消置顶时：依旧显示页面 / 隐藏页面
@@ -240,6 +261,9 @@ export const useSettingStore = defineStore('setting', () => {
     desktopNoteBounds: {},
     fileTreePinnedSection: true,
     fileTreeFontSize: 12.5,
+    sidebarColorLight: '',
+    sidebarColorDark: '',
+    sidebarFollowNoteColor: false,
     noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
     noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
     ipApiUrl: DEFAULT_IP_API_URL,
@@ -256,6 +280,7 @@ export const useSettingStore = defineStore('setting', () => {
     globalHotkey: 'Option+Cmd+A',
     autoSaveInterval: 500,
     autoDeleteDays: 0,
+    updateCheckFrequency: 'daily',
     codeTheme: 'tokyo-night-dark',
     editorStylePreset: 'default',
     customEditorStyle: {
@@ -312,6 +337,10 @@ export const useSettingStore = defineStore('setting', () => {
       key === 'tabSize' ? clampTabSize(value as number)
       : key === 'noteBorderWidth' ? clampNoteBorderWidth(value)
       : key === 'fileTreeFontSize' ? clampFileTreeFontSize(value)
+      : key === 'sidebarColorLight' ? normalizeOptionalHexColor(value)
+      : key === 'sidebarColorDark' ? normalizeOptionalHexColor(value)
+      : key === 'sidebarFollowNoteColor' ? Boolean(value)
+      : key === 'updateCheckFrequency' ? normalizeUpdateCheckFrequency(value)
       : key === 'ipApiUrl' ? String(value ?? '').trim()
       : key === 'noteLogoStyle' ? normalizeNoteLogoStyle(value)
       : key === 'noteLogoVariant' ? normalizeNoteLogoVariant(settings.value.noteLogoStyle, value)
@@ -364,6 +393,10 @@ export const useSettingStore = defineStore('setting', () => {
           tabSize: clampTabSize(parsed.tabSize ?? settings.value.tabSize),
           noteBorderWidth: clampNoteBorderWidth(parsed.noteBorderWidth ?? settings.value.noteBorderWidth),
           fileTreeFontSize: clampFileTreeFontSize(parsed.fileTreeFontSize ?? settings.value.fileTreeFontSize),
+          sidebarColorLight: normalizeOptionalHexColor(parsed.sidebarColorLight ?? settings.value.sidebarColorLight),
+          sidebarColorDark: normalizeOptionalHexColor(parsed.sidebarColorDark ?? settings.value.sidebarColorDark),
+          sidebarFollowNoteColor: Boolean(parsed.sidebarFollowNoteColor ?? settings.value.sidebarFollowNoteColor),
+          updateCheckFrequency: normalizeUpdateCheckFrequency(parsed.updateCheckFrequency ?? settings.value.updateCheckFrequency),
           noteLogoStyle: normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
           noteLogoVariant: normalizeNoteLogoVariant(
             normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
@@ -462,6 +495,9 @@ export const useSettingStore = defineStore('setting', () => {
     desktopNoteBounds: {},
       fileTreePinnedSection: true,
       fileTreeFontSize: 12.5,
+      sidebarColorLight: '',
+      sidebarColorDark: '',
+      sidebarFollowNoteColor: false,
       noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
       noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
       ipApiUrl: DEFAULT_IP_API_URL,
@@ -478,6 +514,7 @@ export const useSettingStore = defineStore('setting', () => {
       globalHotkey: 'Option+Cmd+A',
       autoSaveInterval: 500,
       autoDeleteDays: 0,
+      updateCheckFrequency: 'daily',
       codeTheme: 'tokyo-night-dark',
       editorStylePreset: 'default',
       customEditorStyle: {

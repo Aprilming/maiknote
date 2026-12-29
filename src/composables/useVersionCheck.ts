@@ -5,6 +5,10 @@ import { getVersion } from '@tauri-apps/api/app'
 import { relaunch } from '@tauri-apps/plugin-process'
 import i18n from '../i18n'
 import packageJson from '../../package.json'
+import type { UpdateCheckFrequency } from '@/stores/settingStore'
+
+const LAST_UPDATE_CHECK_KEY = 'maiknote-last-update-check'
+const DAY_MS = 24 * 60 * 60 * 1000
 
 interface UpdateInfo {
   version: string
@@ -42,14 +46,36 @@ type DownloadState = 'idle' | 'checking' | 'downloading' | 'installing' | 'done'
 const downloadState = ref<DownloadState>('idle')
 const downloadProgress = ref(0)
 
+function readLastCheckTime(): number {
+  try {
+    const raw = localStorage.getItem(LAST_UPDATE_CHECK_KEY)
+    const ts = Number(raw)
+    return Number.isFinite(ts) && ts > 0 ? ts : 0
+  } catch {
+    return 0
+  }
+}
+
+function saveLastCheckTime(ts = Date.now()): void {
+  try {
+    localStorage.setItem(LAST_UPDATE_CHECK_KEY, String(ts))
+  } catch {
+    /* ignore storage error */
+  }
+}
+
 // 检查更新（优先直连 GitHub，5s 超时即回退到加速域名 github.91kfc.vip，均失败则报错）
 async function checkForUpdates(): Promise<boolean> {
+  if (downloadState.value === 'checking' || downloadState.value === 'downloading' || downloadState.value === 'installing') {
+    return false
+  }
   downloadState.value = 'checking'
   checkError.value = null
   updateAvailable.value = false
 
   try {
     const update = await invoke<UpdateInfo | null>('updater_check')
+    saveLastCheckTime()
     if (update) {
       latestVersion.value = update.version
       updateAvailable.value = true
@@ -64,6 +90,17 @@ async function checkForUpdates(): Promise<boolean> {
     downloadState.value = 'error'
     return false
   }
+}
+
+/** 按用户设定的检查频率决定是否自动检查更新 */
+async function checkForUpdatesIfDue(frequency: UpdateCheckFrequency): Promise<boolean> {
+  if (frequency === 'never') return false
+  const intervalMs = frequency === 'weekly' ? 7 * DAY_MS : DAY_MS
+  const lastChecked = readLastCheckTime()
+  if (lastChecked > 0 && Date.now() - lastChecked < intervalMs) {
+    return false
+  }
+  return await checkForUpdates()
 }
 
 // 下载并安装更新（直连下载首包超时/持续低速时自动熔断并切到 github.91kfc.vip；
@@ -120,6 +157,7 @@ export function useVersionCheck() {
     downloadState,
     downloadProgress,
     checkForUpdates,
+    checkForUpdatesIfDue,
     downloadAndInstall,
   }
 }

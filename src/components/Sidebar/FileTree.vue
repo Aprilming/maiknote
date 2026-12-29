@@ -11,6 +11,7 @@ import NoteColorPicker from '@/components/NoteColorPicker.vue'
 import NoteLogo from '@/components/NoteLogo.vue'
 import { useTheme } from '@/composables/useTheme'
 import { TREE_DARK_COLORS, TREE_LIGHT_COLORS } from '@/utils/treeColors'
+import { SIDEBAR_DARK_PRESETS, SIDEBAR_LIGHT_PRESETS, isCustomSidebarColor } from '@/utils/sidebarColors'
 import { useWorkspaceTransfer } from '@/composables/useWorkspaceTransfer'
 import WorkspaceTransferDialog from '@/components/Sidebar/WorkspaceTransferDialog.vue'
 import WorkspaceSwitcher from '@/components/Sidebar/WorkspaceSwitcher.vue'
@@ -29,6 +30,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'collapse'): void
   (e: 'resize', width: number): void
+  (e: 'open-settings'): void
 }>()
 
 const noteStore = useNoteStore()
@@ -57,6 +59,69 @@ const { t } = useI18n()
 
 const { isDark } = useTheme()
 const treeColors = computed(() => (isDark() ? TREE_DARK_COLORS : TREE_LIGHT_COLORS))
+
+const fileTreeStyle = computed(() => {
+  const style: Record<string, string | number> = {
+    width: `${props.width}px`,
+    '--tree-fs-scale': treeFontScale.value,
+  }
+  if (settingStore.settings.sidebarFollowNoteColor) {
+    style['--side-panel-bg'] = 'var(--note-panel)'
+  } else {
+    const customBg = isDark()
+      ? settingStore.settings.sidebarColorDark
+      : settingStore.settings.sidebarColorLight
+    if (customBg) {
+      style['--side-panel-bg'] = customBg
+    }
+  }
+  return style
+})
+
+// ---------- 侧边栏背景色快捷面板 ----------
+
+const sidebarColorPopOpen = ref(false)
+const sidebarFollowNoteColor = computed(() => settingStore.settings.sidebarFollowNoteColor)
+const sidebarColorKey = computed<'sidebarColorDark' | 'sidebarColorLight'>(() =>
+  isDark() ? 'sidebarColorDark' : 'sidebarColorLight'
+)
+const currentSidebarColor = computed(() => settingStore.settings[sidebarColorKey.value])
+const currentSidebarPresets = computed(() =>
+  isDark() ? SIDEBAR_DARK_PRESETS : SIDEBAR_LIGHT_PRESETS
+)
+const isCurrentSidebarColorCustom = computed(() =>
+  !sidebarFollowNoteColor.value && isCustomSidebarColor(currentSidebarColor.value, currentSidebarPresets.value)
+)
+const sidebarColorFallback = computed(() => (isDark() ? '#25262b' : '#f5f6f8'))
+
+function toggleSidebarColorPop() {
+  if (!sidebarColorPopOpen.value) {
+    trashExpanded.value = false
+    closeContextMenu()
+  }
+  sidebarColorPopOpen.value = !sidebarColorPopOpen.value
+}
+
+function closeSidebarColorPop() {
+  sidebarColorPopOpen.value = false
+}
+
+function setSidebarColor(color: string) {
+  if (settingStore.settings.sidebarFollowNoteColor) {
+    settingStore.updateSettings('sidebarFollowNoteColor', false)
+  }
+  settingStore.updateSettings(sidebarColorKey.value, color)
+}
+
+function toggleSidebarFollowNoteColor() {
+  settingStore.updateSettings('sidebarFollowNoteColor', !settingStore.settings.sidebarFollowNoteColor)
+}
+
+function ctxSidebarColor() {
+  closeContextMenu()
+  trashExpanded.value = false
+  sidebarColorPopOpen.value = true
+}
 
 const EXPANDED_KEY = 'fileTree.expandedDirs'
 const ROOT_EXPANDED_KEY = 'fileTree.rootExpanded'
@@ -121,6 +186,9 @@ watch(trashExpanded, (value) => {
 const trashPreview = ref<Note | null>(null)
 
 function toggleTrash() {
+  if (!trashExpanded.value) {
+    sidebarColorPopOpen.value = false
+  }
   trashExpanded.value = !trashExpanded.value
 }
 
@@ -965,20 +1033,32 @@ function stopResize() {
   window.removeEventListener('pointerup', stopResize)
 }
 
-// 点浮层外面就收起回收站浮层
+// 点浮层外面就收起回收站浮层与侧边栏配色浮层
 function onGlobalPointerDown(e: PointerEvent) {
-  if (!trashExpanded.value) return
   const el = e.target as HTMLElement | null
-  if (el && (el.closest('.trash-pop') || el.closest('.trash-foot-btn'))) return
-  trashExpanded.value = false
+  if (trashExpanded.value && (!el || (!el.closest('.trash-pop') && !el.closest('.trash-foot-btn')))) {
+    trashExpanded.value = false
+  }
+  if (sidebarColorPopOpen.value && (!el || (!el.closest('.sidebar-color-pop') && !el.closest('.sidebar-color-btn')))) {
+    sidebarColorPopOpen.value = false
+  }
 }
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && sidebarColorPopOpen.value) {
+    sidebarColorPopOpen.value = false
+  }
+}
+
 onMounted(() => {
   document.addEventListener('pointerdown', onGlobalPointerDown, true)
+  document.addEventListener('keydown', onGlobalKeydown)
 })
 
 onBeforeUnmount(() => {
   stopResize()
   document.removeEventListener('pointerdown', onGlobalPointerDown, true)
+  document.removeEventListener('keydown', onGlobalKeydown)
 })
 </script>
 
@@ -987,7 +1067,7 @@ onBeforeUnmount(() => {
     class="file-tree"
     data-filetree
     :class="{ resizing, 'under-titlebar': titleBarAlwaysVisible }"
-    :style="{ width: `${props.width}px`, '--tree-fs-scale': treeFontScale }"
+    :style="fileTreeStyle"
     @contextmenu.prevent
   >
     <header class="tree-head">
@@ -1254,21 +1334,121 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
+    <!-- 侧边栏颜色快捷弹层：直接在侧边栏上点选/取色，实时预览效果 -->
+    <Transition name="trash-pop">
+      <div v-if="sidebarColorPopOpen" class="sidebar-color-pop" @click.stop @contextmenu.stop>
+        <div class="sidebar-color-pop-head">
+          <i class="i-mdi-palette-outline"></i>
+          <span class="sidebar-color-pop-title">{{ $t('fileTree.sidebarColor') }}</span>
+          <span class="sidebar-color-pop-badge">
+            {{
+              sidebarFollowNoteColor
+                ? $t('fileTree.sidebarFollowNoteShort')
+                : (currentSidebarColor ? currentSidebarColor.toUpperCase() : $t('colorPicker.default'))
+            }}
+          </span>
+          <button
+            class="sidebar-color-pop-close"
+            type="button"
+            :title="$t('titlebar.close')"
+            @click.stop="closeSidebarColorPop"
+          >
+            <i class="i-mdi-close"></i>
+          </button>
+        </div>
+        <button
+          class="sidebar-follow-row"
+          :class="{ active: sidebarFollowNoteColor }"
+          type="button"
+          role="switch"
+          :aria-checked="sidebarFollowNoteColor"
+          @click="toggleSidebarFollowNoteColor"
+        >
+          <i class="i-mdi-auto-fix"></i>
+          <span class="sidebar-follow-label">{{ $t('fileTree.sidebarFollowNote') }}</span>
+          <span class="sidebar-follow-switch" :class="{ on: sidebarFollowNoteColor }">
+            <span class="sidebar-follow-knob"></span>
+          </span>
+        </button>
+        <div class="sidebar-color-grid">
+          <button
+            class="sidebar-color-chip sidebar-color-chip-none"
+            :class="{ active: !sidebarFollowNoteColor && !currentSidebarColor }"
+            type="button"
+            :title="$t('colorPicker.default')"
+            @click="setSidebarColor('')"
+          >
+            <i class="i-mdi-close"></i>
+          </button>
+          <button
+            v-for="color in currentSidebarPresets"
+            :key="color"
+            class="sidebar-color-chip"
+            :class="{ active: !sidebarFollowNoteColor && currentSidebarColor.toLowerCase() === color.toLowerCase() }"
+            type="button"
+            :style="{ background: color }"
+            :title="color.toUpperCase()"
+            @click="setSidebarColor(color)"
+          ></button>
+          <label
+            class="sidebar-color-chip sidebar-color-chip-custom"
+            :class="{ active: isCurrentSidebarColorCustom }"
+            :style="isCurrentSidebarColorCustom ? { background: currentSidebarColor } : undefined"
+            :title="$t('colorPicker.customColor')"
+          >
+            <i class="i-mdi-palette-outline"></i>
+            <input
+              type="color"
+              class="sidebar-color-input"
+              :value="currentSidebarColor || sidebarColorFallback"
+              @input="setSidebarColor(($event.target as HTMLInputElement).value)"
+            />
+          </label>
+        </div>
+      </div>
+    </Transition>
+
     <!-- 写作足迹：一年热力图，看哪天动过笔记 -->
     <ContributionGraph />
 
     <footer class="tree-foot">
       <button
-        class="foot-btn trash-foot-btn"
+        class="foot-icon-btn trash-foot-btn"
         :class="{ expanded: trashExpanded }"
+        type="button"
+        :title="noteStore.trashedNotes.length ? `${$t('fileTree.trash')} (${noteStore.trashedNotes.length})` : $t('fileTree.trash')"
         @click="toggleTrash"
         @contextmenu="openContextMenu($event, { type: 'trash' })"
       >
         <i class="i-mdi-trash-can-outline"></i>
-        <span>{{ $t('fileTree.trash') }}</span>
-        <span class="foot-count">{{ noteStore.trashedNotes.length || '' }}</span>
-        <i class="i-mdi-chevron-right foot-chevron" :class="{ expanded: trashExpanded }"></i>
+        <span v-if="noteStore.trashedNotes.length" class="trash-foot-badge">
+          {{ noteStore.trashedNotes.length > 99 ? '99+' : noteStore.trashedNotes.length }}
+        </span>
       </button>
+      <div class="tree-foot-right">
+        <button
+          class="foot-icon-btn sidebar-color-btn"
+          :class="{ active: sidebarColorPopOpen }"
+          type="button"
+          :title="$t('fileTree.sidebarColor')"
+          @click.stop="toggleSidebarColorPop"
+        >
+          <i class="i-mdi-palette-outline"></i>
+          <span
+            v-if="sidebarFollowNoteColor || currentSidebarColor"
+            class="sidebar-color-dot"
+            :style="{ background: sidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"
+          ></span>
+        </button>
+        <button
+          class="foot-icon-btn"
+          type="button"
+          :title="$t('titlebar.settings')"
+          @click="emit('open-settings')"
+        >
+          <i class="i-mdi-cog-outline"></i>
+        </button>
+      </div>
     </footer>
 
     <div class="resize-handle" @pointerdown.prevent="startResize"></div>
@@ -1329,6 +1509,11 @@ onBeforeUnmount(() => {
         <button class="ctx-item" @click="ctxNewRootDir">
           <i class="i-mdi-folder-plus-outline"></i>
           <span>{{ $t('dirTree.newDir') }}</span>
+        </button>
+        <div class="ctx-sep"></div>
+        <button class="ctx-item" @click="ctxSidebarColor">
+          <i class="i-mdi-palette-outline"></i>
+          <span>{{ $t('fileTree.sidebarColor') }}</span>
         </button>
       </template>
 
@@ -1519,7 +1704,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   user-select: none;
   -webkit-user-select: none;
-  transition: margin-top var(--duration-normal) var(--ease-out);
+  transition: margin-top var(--duration-normal) var(--ease-out), background-color var(--duration-normal) var(--ease-out);
 }
 
 /* 悬浮标题栏常显时（置顶 / 始终显示）让出顶部位置：8px 上边距 + 40px 标题栏 + 8px 间距 */
@@ -1961,6 +2146,13 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--color-border);
 }
 
+.tree-foot-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .foot-btn {
   display: flex;
   align-items: center;
@@ -1985,6 +2177,248 @@ onBeforeUnmount(() => {
 .foot-btn:hover {
   background: color-mix(in srgb, var(--color-text-secondary) 12%, transparent);
   color: var(--color-text);
+}
+
+.foot-icon-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: calc(26px * var(--tree-fs-scale, 1));
+  height: calc(26px * var(--tree-fs-scale, 1));
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.foot-icon-btn i {
+  font-size: calc(14px * var(--tree-fs-scale, 1));
+}
+
+.foot-icon-btn:hover {
+  background: color-mix(in srgb, var(--color-text-secondary) 12%, transparent);
+  color: var(--color-text);
+}
+
+.foot-icon-btn.active {
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  color: var(--color-primary);
+}
+
+.sidebar-color-dot {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid var(--color-border);
+  pointer-events: none;
+}
+
+/* 侧边栏背景色快捷浮层 */
+.sidebar-color-pop {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 46px;
+  z-index: 41;
+  background: var(--color-popup-bg, var(--color-surface));
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);
+  overflow: hidden;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.sidebar-color-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 8px 6px 10px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: calc(11px * var(--tree-fs-scale, 1));
+  color: var(--color-text-secondary);
+}
+
+.sidebar-color-pop-head > i {
+  font-size: calc(13px * var(--tree-fs-scale, 1));
+  color: var(--color-primary);
+  flex-shrink: 0;
+}
+
+.sidebar-color-pop-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-color-pop-badge {
+  font-size: calc(10px * var(--tree-fs-scale, 1));
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+}
+
+.sidebar-color-pop-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-color-pop-close i {
+  font-size: 13px;
+}
+
+.sidebar-color-pop-close:hover {
+  background: color-mix(in srgb, var(--color-text-secondary) 14%, transparent);
+  color: var(--color-text);
+}
+
+.sidebar-follow-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-bottom: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-text);
+  font-size: calc(11.5px * var(--tree-fs-scale, 1));
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-follow-row:hover {
+  background: color-mix(in srgb, var(--color-text-secondary) 8%, transparent);
+}
+
+.sidebar-follow-row > i {
+  font-size: calc(13px * var(--tree-fs-scale, 1));
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+}
+
+.sidebar-follow-row.active > i {
+  color: var(--color-primary);
+}
+
+.sidebar-follow-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-follow-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text-secondary) 28%, transparent);
+  flex-shrink: 0;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-follow-switch.on {
+  background: var(--color-primary);
+}
+
+.sidebar-follow-knob {
+  width: 11px;
+  height: 11px;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-follow-switch.on .sidebar-follow-knob {
+  transform: translateX(11px);
+}
+
+.sidebar-color-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  justify-items: center;
+  padding: 10px;
+}
+
+.sidebar-color-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--color-border);
+  background: var(--color-background);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: transform var(--duration-fast) var(--ease-out), border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-color-chip:hover {
+  transform: scale(1.1);
+}
+
+.sidebar-color-chip.active {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 24%, transparent);
+}
+
+.sidebar-color-chip-none i {
+  font-size: 13px;
+}
+
+.sidebar-color-chip-custom {
+  background: conic-gradient(from 0deg, #ff5f56, #ffbd2e, #27c93f, #2196f3, #9c27b0, #ff5f56);
+  border-color: transparent;
+  color: #fff;
+  overflow: hidden;
+}
+
+.sidebar-color-chip-custom i {
+  font-size: 13px;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.sidebar-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
 }
 
 /* 回收站浮层 */
@@ -2139,41 +2573,37 @@ onBeforeUnmount(() => {
   transform: translateY(6px);
 }
 
-/* 侧栏底部：回收站入口 */
+/* 侧栏底部：回收站入口（紧凑图标按钮） */
 .trash-foot-btn {
-  justify-content: flex-start;
-  padding: 0 8px;
-  color: color-mix(in srgb, var(--tree-trash) 55%, var(--color-text-secondary));
+  color: var(--tree-trash);
 }
 
-.trash-foot-btn > i:first-child {
+.trash-foot-btn:hover {
+  background: color-mix(in srgb, var(--tree-trash) 12%, transparent);
   color: var(--tree-trash);
 }
 
 .trash-foot-btn.expanded {
-  background: color-mix(in srgb, var(--tree-trash) 14%, transparent);
-  color: var(--tree-trash);
-}
-
-.foot-count {
-  margin-left: auto;
-  padding: 0 5px;
-  font-size: calc(10px * var(--tree-fs-scale, 1));
-  line-height: calc(14px * var(--tree-fs-scale, 1));
-  border-radius: 999px;
-  color: var(--tree-trash);
   background: color-mix(in srgb, var(--tree-trash) 16%, transparent);
+  color: var(--tree-trash);
+}
+
+.trash-foot-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--tree-trash);
+  color: #fff;
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 600;
+  text-align: center;
   font-variant-numeric: tabular-nums;
-}
-
-.foot-btn .foot-chevron {
-  font-size: calc(12px * var(--tree-fs-scale, 1));
-  opacity: 0.55;
-  transition: transform var(--duration-fast) var(--ease-out);
-}
-
-.foot-btn .foot-chevron.expanded {
-  transform: rotate(90deg);
+  pointer-events: none;
 }
 
 /* 拖拽调宽 */

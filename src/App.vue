@@ -57,7 +57,7 @@ watch(() => settingStore.settings.trayIconEnabled, (enabled) => {
   })
 }, { immediate: true })
 
-const { latestVersion, updateAvailable, checkForUpdates, downloadAndInstall, downloadState, downloadProgress } = useVersionCheck()
+const { latestVersion, updateAvailable, checkForUpdatesIfDue, downloadAndInstall, downloadState, downloadProgress } = useVersionCheck()
 
 // 当前页面：'editor' | 'settings' | 'search'
 const currentView = ref<'editor' | 'settings' | 'search'>('editor')
@@ -357,6 +357,10 @@ onMounted(async () => {
       ensureWindowVisible()
       // 按回快捷键把窗口叫回来了 -> 练习完成
       if (showShortcutCoach.value && coachPhase.value === 'hidden') finishShortcutCoach()
+      // 长期常驻不退出时，窗口回到前台顺带按频率检查是否到期
+      if (isAppReady.value) {
+        void checkForUpdatesIfDue(settingStore.settings.updateCheckFrequency)
+      }
     } else if (showShortcutCoach.value && coachPhase.value === 'start') {
       // 后端事件没送到时的兜底：确认窗口是真的被收起了，
       // 而不是用户只是点了别的应用（那样窗口还杵在原地）。
@@ -377,8 +381,8 @@ onMounted(async () => {
 
   // 标记初始化完成
   isAppReady.value = true
-  // 冷启动时自动检查更新
-  await checkForUpdates()
+  // 冷启动时按设置的检查频率自动检查更新
+  await checkForUpdatesIfDue(settingStore.settings.updateCheckFrequency)
 })
 
 onUnmounted(() => {
@@ -413,6 +417,7 @@ onUnmounted(() => {
           :width="sidebarWidth"
           @collapse="toggleSidebar"
           @resize="handleSidebarResize"
+          @open-settings="openSettings"
         />
         <!-- 侧栏开关：贴在编辑器左下角、字数统计的上方（原来展开按钮的位置） -->
         <div class="editor-main">
