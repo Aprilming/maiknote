@@ -557,6 +557,26 @@ export const useNoteStore = defineStore('note', () => {
         }
       }
 
+      // 防呆：metadata 为空但磁盘上已有非空 .md 笔记（例如同步未就绪或 metadata.json 意外缺失），
+      // 绝不新建一条 New Note 去覆盖索引，而是先把磁盘上的笔记自动收编回来
+      if (loadedNotes.length === 0) {
+        try {
+          const diskFiles = await fs.listNoteFiles()
+          const nonEmptyFiles = diskFiles.filter(f => f.size > 0)
+          if (nonEmptyFiles.length > 0) {
+            for (const entry of nonEmptyFiles) {
+              const recovered = await buildNoteFromFileEntry(entry)
+              loadedNotes.push(recovered)
+            }
+            notes.value = loadedNotes
+            await saveMetadataToCloud()
+            console.warn(`[MaikNote] metadata.json 为空，已自动从磁盘收编 ${loadedNotes.length} 篇笔记`)
+          }
+        } catch (e) {
+          console.error('Failed to auto-recover notes from disk:', e)
+        }
+      }
+
       // 恢复上次打开的笔记（确保在过滤后的列表中）
       const lastOpenedId =
         localStorage.getItem(workspaceScopedKey('lastOpenedNoteId')) ??
@@ -572,8 +592,7 @@ export const useNoteStore = defineStore('note', () => {
     } catch (e) {
       loadError.value = e as Error
       console.error('Failed to load notes from iCloud:', e)
-      // Create initial note on error
-      createNoteAtHead()
+      // 加载失败（如 metadata.json 损坏）时绝不自动新建 New Note，避免后续自动保存把原索引覆盖成 1 条空笔记
     } finally {
       loadedWorkspaceId.value = loadingWorkspaceId
       isLoading.value = false
@@ -609,6 +628,9 @@ export const useNoteStore = defineStore('note', () => {
    * Save metadata to iCloud (internal function)
    */
   async function saveMetadataToCloud(): Promise<void> {
+    if (loadError.value) {
+      throw new Error('笔记索引加载失败，已禁止写入 metadata.json 以免覆盖原数据')
+    }
     const metadata: NoteMetadata = {
       version: METADATA_VERSION,
       notes: notes.value.map((note) => ({
@@ -1224,6 +1246,42 @@ export const useNoteStore = defineStore('note', () => {
     }
   }
 
+  /** 一键把所有磁盘残留文件恢复回各自目录的笔记列表 */
+  async function restoreAllOrphanFiles(): Promise<void> {
+    const list = [...orphanFiles.value]
+    if (!list.length) return
+    let done = 0
+    let failed = 0
+    let lastRestoredId: string | null = null
+    for (const entry of list) {
+      try {
+        const restored = await buildNoteFromFileEntry(entry)
+        const dup = notes.value.findIndex(n => n.id === restored.id)
+        if (dup !== -1) notes.value.splice(dup, 1)
+        notes.value.unshift(restored)
+        orphanFiles.value = orphanFiles.value.filter(f => f.path !== entry.path)
+        lastRestoredId = restored.id
+        done++
+      } catch (e) {
+        console.error('Failed to restore orphan file:', e)
+        failed++
+      }
+    }
+    if (done > 0) {
+      try {
+        await saveMetadataToCloud()
+      } catch (e) {
+        console.error('Failed to persist metadata after restoring all orphans:', e)
+      }
+      if (lastRestoredId) currentNoteId.value = lastRestoredId
+    }
+    if (failed > 0) {
+      showHint(i18n.global.t('trash.emptyFailed', { count: failed }))
+    } else if (done > 0) {
+      showHint(i18n.global.t('trash.orphanRestoreAllDone', { count: done }))
+    }
+  }
+
   function togglePin(id: string) {
     const note = notes.value.find(n => n.id === id)
     if (note) {
@@ -1642,6 +1700,7 @@ export const useNoteStore = defineStore('note', () => {
     trashOrphanFile,
     trashAllOrphanFiles,
     restoreOrphanFile,
+    restoreAllOrphanFiles,
     togglePin,
     toggleLock,
     reorderNotes,

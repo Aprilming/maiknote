@@ -225,9 +225,12 @@ async function purgeTrashed(note: Note) {
 async function emptyTrashAll() {
   const count = noteStore.trashedNotes.length
   if (!count) return
+  const word = t('trash.emptyConfirmWord')
   const confirmed = await confirmAction({
     message: t('trash.emptyConfirm', { count }),
-    confirmText: t('trash.empty')
+    confirmText: t('trash.empty'),
+    requireText: word,
+    requirePlaceholder: t('trash.emptyConfirmPlaceholder', { word })
   })
   if (!confirmed) return
   closeTrashPreview()
@@ -272,13 +275,33 @@ async function trashOrphan(file: NoteFileEntry) {
 async function trashAllOrphans() {
   const count = noteStore.orphanFiles.length
   if (!count) return
+  const word = t('trash.emptyConfirmWord')
   const confirmed = await confirmAction({
     message: t('trash.orphanTrashAllConfirm', { count }),
-    confirmText: t('trash.orphanTrashAll')
+    confirmText: t('trash.orphanTrashAll'),
+    ...(count >= 3
+      ? {
+          requireText: word,
+          requirePlaceholder: t('trash.emptyConfirmPlaceholder', { word })
+        }
+      : {})
   })
   if (!confirmed) return
   closeContextMenu()
   await noteStore.trashAllOrphanFiles()
+}
+
+const restoringAllOrphans = ref(false)
+
+async function restoreAllOrphans() {
+  if (!noteStore.orphanFiles.length || restoringAllOrphans.value) return
+  closeContextMenu()
+  restoringAllOrphans.value = true
+  try {
+    await noteStore.restoreAllOrphanFiles()
+  } finally {
+    restoringAllOrphans.value = false
+  }
 }
 
 function isExpanded(id: string): boolean {
@@ -682,6 +705,10 @@ function ctxTrashOrphan() {
 
 function ctxTrashAllOrphans() {
   void trashAllOrphans()
+}
+
+function ctxRestoreAllOrphans() {
+  void restoreAllOrphans()
 }
 
 function ctxRescanOrphans() {
@@ -1260,6 +1287,16 @@ onBeforeUnmount(() => {
         </span>
         <i class="i-mdi-database-alert-outline row-icon"></i>
         <span class="row-label">{{ $t('trash.diskLeftovers') }}</span>
+        <button
+          v-if="noteStore.orphanFiles.length"
+          class="orphan-restore-all-btn"
+          :disabled="restoringAllOrphans"
+          :title="$t('trash.orphanRestoreAll')"
+          @click.stop="restoreAllOrphans"
+        >
+          <i class="i-mdi-restore"></i>
+          <span>{{ $t('trash.orphanRestoreAllShort') }}</span>
+        </button>
         <span class="row-count">{{ noteStore.orphanFiles.length }}</span>
       </div>
 
@@ -1579,7 +1616,11 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-else-if="ctxTarget?.type === 'orphans'">
-        <button class="ctx-item" :class="{ disabled: !noteStore.orphanFiles.length }" @click="ctxTrashAllOrphans">
+        <button class="ctx-item" :class="{ disabled: !noteStore.orphanFiles.length }" @click="ctxRestoreAllOrphans">
+          <i class="i-mdi-restore"></i>
+          <span>{{ $t('trash.orphanRestoreAll') }}</span>
+        </button>
+        <button class="ctx-item danger" :class="{ disabled: !noteStore.orphanFiles.length }" @click="ctxTrashAllOrphans">
           <i class="i-mdi-delete-sweep-outline"></i>
           <span>{{ $t('trash.orphanTrashAll') }}</span>
         </button>
@@ -2734,6 +2775,35 @@ onBeforeUnmount(() => {
 
 .orphan-row .orphan-action:first-of-type {
   color: var(--color-success);
+}
+
+.orphan-restore-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  height: calc(18px * var(--tree-fs-scale, 1));
+  padding: 0 6px;
+  margin-right: 4px;
+  border: 1px solid color-mix(in srgb, var(--color-success) 38%, transparent);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-success) 10%, transparent);
+  color: var(--color-success);
+  font-size: calc(10.5px * var(--tree-fs-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.orphan-restore-all-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-success) 20%, transparent);
+  border-color: color-mix(in srgb, var(--color-success) 60%, transparent);
+}
+
+.orphan-restore-all-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
 }
 
 .tree-empty.small {

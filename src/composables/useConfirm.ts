@@ -8,6 +8,10 @@ export interface ConfirmOptions {
   cancelText?: string
   /** 危险操作：确认按钮用红色 */
   danger?: boolean
+  /** 高危操作二次校验：要求用户输入指定文本后才解锁确认按钮（防误点一键清空） */
+  requireText?: string
+  /** 输入框提示文案 */
+  requirePlaceholder?: string
 }
 
 interface ConfirmState extends ConfirmOptions {
@@ -23,6 +27,8 @@ const state = reactive<ConfirmState>({
   confirmText: '',
   cancelText: '',
   danger: true,
+  requireText: '',
+  requirePlaceholder: '',
   resolve: null,
 })
 
@@ -44,6 +50,8 @@ export function confirmAction(options: ConfirmOptions | string): Promise<boolean
   state.confirmText = opts.confirmText ?? ''
   state.cancelText = opts.cancelText ?? ''
   state.danger = opts.danger ?? true
+  state.requireText = opts.requireText ?? ''
+  state.requirePlaceholder = opts.requirePlaceholder ?? ''
   state.open = true
 
   return new Promise<boolean>((resolve) => {

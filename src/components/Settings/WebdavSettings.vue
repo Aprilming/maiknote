@@ -348,8 +348,22 @@
 
             <div v-if="pendingForce && pendingForce.spaceId === ws.id" class="wd-confirm">
               <span class="wd-confirm-text">{{ confirmText(ws, pendingForce.mode) }}</span>
+              <input
+                v-if="pendingForce.mode === 'wipe'"
+                v-model="forceConfirmInput"
+                class="wd-input wd-input-sm wd-confirm-input"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                :placeholder="$t('webdav.confirmWipeInputPlaceholder', { name: ws.name })"
+              />
               <span class="wd-spacer" />
-              <button class="wd-btn wd-btn-xs wd-btn-danger" type="button" @click="confirmForce(ws)">
+              <button
+                class="wd-btn wd-btn-xs wd-btn-danger"
+                type="button"
+                :disabled="pendingForce.mode === 'wipe' && forceConfirmInput.trim() !== ws.name"
+                @click="confirmForce(ws)"
+              >
                 {{ $t('webdav.confirmDo') }}
               </button>
               <button class="wd-btn wd-btn-xs" type="button" @click="cancelForce">
@@ -646,13 +660,16 @@ function toggleAdvanced(workspaceId: string) {
 }
 
 const pendingForce = ref<{ spaceId: string; mode: WebdavForceMode } | null>(null)
+const forceConfirmInput = ref('')
 
 function askForce(ws: Workspace, mode: WebdavForceMode) {
   pendingForce.value = { spaceId: ws.id, mode }
+  forceConfirmInput.value = ''
 }
 
 function cancelForce() {
   pendingForce.value = null
+  forceConfirmInput.value = ''
 }
 
 function confirmText(ws: Workspace, mode: WebdavForceMode): string {
@@ -665,7 +682,9 @@ function confirmText(ws: Workspace, mode: WebdavForceMode): string {
 async function confirmForce(ws: Workspace) {
   const pending = pendingForce.value
   if (!pending || pending.spaceId !== ws.id) return
+  if (pending.mode === 'wipe' && forceConfirmInput.value.trim() !== ws.name) return
   pendingForce.value = null
+  forceConfirmInput.value = ''
   await sync.forceSpace(ws, pending.mode)
 }
 
@@ -1257,6 +1276,7 @@ function lastSyncText(workspaceId: string): string {
 
 .wd-confirm {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 7px 9px;
@@ -1269,6 +1289,11 @@ function lastSyncText(workspaceId: string): string {
   font-size: 11px;
   line-height: 1.45;
   color: var(--st-text, #1d1d1f);
+}
+
+.wd-confirm-input {
+  flex: 1 1 150px;
+  min-width: 140px;
 }
 
 .wd-status {

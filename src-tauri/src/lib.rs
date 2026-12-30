@@ -644,15 +644,71 @@ async fn read_metadata(app: AppHandle, base_path: String) -> Result<String, Stri
     }
 }
 
+/// 解析 metadata.json 中的 notes 数组长度（格式无效时返回 None）
+fn count_metadata_notes(content: &str) -> Option<usize> {
+    let val: serde_json::Value = serde_json::from_str(content).ok()?;
+    val.get("notes")?.as_array().map(|a| a.len())
+}
+
+/// 统计工作空间目录下 .md 笔记文件数，达到 limit 即提前停止（避免大目录全盘扫描）
+fn count_workspace_md_files(dir: &Path, limit: usize) -> usize {
+    fn walk(dir: &Path, depth: usize, limit: usize, count: &mut usize) {
+        if *count >= limit || depth > 8 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else { return; };
+        for entry in entries.flatten() {
+            if *count >= limit {
+                return;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue; };
+            if name_str.starts_with('.') || name_str == "images" {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, limit, count);
+            } else if name_str.to_ascii_lowercase().ends_with(".md") {
+                *count += 1;
+            }
+        }
+    }
+    let mut count = 0;
+    walk(dir, 0, limit, &mut count);
+    count
+}
+
 /// Write metadata.json file
 #[tauri::command]
 async fn write_metadata(app: AppHandle, base_path: String, content: String) -> Result<(), String> {
     let base = workspace_base(&app, &base_path)?;
     let path = checked_workspace_file(&base, "metadata.json")?;
-    // 覆盖前先留一份上一版索引：万一写进去的是空表或坏数据，还能从这里捞回来
+    let new_count = count_metadata_notes(&content);
+
+    // 覆盖前检查旧索引：防止异常状态把几十篇笔记的索引覆盖成 0/1 条空索引
     if workspace::safe_fs::exists(&path) {
-        if let Ok(backup) = checked_workspace_file(&base, "metadata.bak.json") {
-            let _ = workspace::safe_fs::copy_file(&path, &backup, true);
+        if let Ok(Some(old_content)) = workspace::safe_fs::read_to_string(&path) {
+            let old_count = count_metadata_notes(&old_content).unwrap_or(0);
+            if let Some(nc) = new_count {
+                if old_count >= 5 && nc <= 1 && count_workspace_md_files(Path::new(&base), 3) >= 3 {
+                    return Err(format!(
+                        "检测到笔记索引异常锐减（{} 篇 -> {} 篇），但磁盘上仍有笔记文件，已拒绝覆盖 metadata.json 以防数据丢失",
+                        old_count, nc
+                    ));
+                }
+            }
+            // 留一份上一版索引备份，且绝不用更小/残缺的索引覆盖已有的完整备份
+            if let Ok(backup) = checked_workspace_file(&base, "metadata.bak.json") {
+                let bak_count = workspace::safe_fs::read_to_string(&backup)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| count_metadata_notes(&s))
+                    .unwrap_or(0);
+                if old_count >= bak_count || old_count >= 5 {
+                    let _ = workspace::safe_fs::copy_file(&path, &backup, true);
+                }
+            }
         }
     }
     workspace::safe_fs::write_file(&path, content.as_bytes(), false)

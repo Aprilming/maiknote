@@ -1117,6 +1117,21 @@ fn merge_json_value(base: Option<&Value>, local: &Value, remote: &Value) -> Valu
     }
 }
 
+fn metadata_notes_count(bytes: &[u8]) -> Option<usize> {
+    let val: Value = serde_json::from_slice(bytes).ok()?;
+    val.get("notes")?.as_array().map(|a| a.len())
+}
+
+/// 判断新索引相对旧索引是否发生「断崖式清空」（旧 >= 5 篇，新 <= 1 篇，且仍有 >= 3 篇 .md 笔记文件）
+fn is_metadata_cliff_drop(old_bytes: &[u8], new_bytes: &[u8], md_count: usize) -> bool {
+    if md_count < 3 {
+        return false;
+    }
+    let Some(old_n) = metadata_notes_count(old_bytes) else { return false; };
+    let Some(new_n) = metadata_notes_count(new_bytes) else { return false; };
+    old_n >= 5 && new_n <= 1
+}
+
 fn merge_json_documents(base: Option<&[u8]>, local: &[u8], remote: &[u8]) -> Result<Vec<u8>, String> {
     let lv: Value = serde_json::from_slice(local).map_err(|e| format!("本地索引不是合法 JSON: {e}"))?;
     let rv: Value = serde_json::from_slice(remote).map_err(|e| format!("远端索引不是合法 JSON: {e}"))?;
@@ -1497,6 +1512,10 @@ async fn force_pull(
     state.clock = clock;
 
     let total = targets.len() as u32;
+    let remote_md_count = targets
+        .keys()
+        .filter(|k| k.starts_with("c/") && k.to_ascii_lowercase().ends_with(".md"))
+        .count();
     let mut done = 0u32;
     let mut out: BTreeMap<String, Entry> = BTreeMap::new();
     let mut kept_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1505,11 +1524,11 @@ async fn force_pull(
         done += 1;
         emit_progress(app, &rt.id, "transfer", done, total, &display_path(&key));
 
-        let bytes = match remote_rel_opt {
+        let mut bytes = match remote_rel_opt {
             Some(remote_rel) => dav.get(&remote_rel).await?,
             None => Vec::new(),
         };
-        let actual_hash = sha256_hex(&bytes);
+        let mut actual_hash = sha256_hex(&bytes);
         let _ = blob_cache_put(app, &actual_hash, &bytes);
 
         let existing = local_files.get(&key).cloned();
@@ -1520,26 +1539,46 @@ async fn force_pull(
                 kept_paths.insert(sc.path.clone());
             }
         } else {
-            if key.starts_with("c/") {
+            let mut blocked_cliff = false;
+            if key == "m/metadata.json" {
                 if let Some(sc) = &existing {
                     if let Ok(old) = fs::read(&sc.path) {
-                        if sha256_hex(&old) == sc.hash {
-                            // 历史备份已先落本地；云端历史上传失败不应阻断「下载覆盖本地」
-                            if let Err(e) = save_history(dav, &rt.id, local_state_dir, app, &key, &sc.hash, Some(&old), "强制下载前-本机", device_id).await {
-                                eprintln!("[sync_engine] 强制下载前备份历史到云端失败 ({key}): {e}");
-                            }
+                        if is_metadata_cliff_drop(&old, &bytes, remote_md_count) {
+                            eprintln!("[sync_engine] 强制下载拦截到云端异常残缺 metadata.json，已保留本地索引");
+                            let _ = save_history(dav, &rt.id, local_state_dir, app, &key, &actual_hash, Some(&bytes), "强制下载-云端异常索引", device_id).await;
+                            let old_hash = sha256_hex(&old);
+                            let _ = upload_remote_file(dav, root_rel, &rt.id, app, &key, &old_hash, &old).await;
+                            bytes = old;
+                            actual_hash = old_hash;
+                            kept_paths.insert(sc.path.clone());
+                            report.skipped += 1;
+                            blocked_cliff = true;
                         }
                     }
                 }
             }
-            let path = write_local_key(rt, &key, &bytes)?;
-            record_written(&key, &path, &bytes, state, local_files);
-            kept_paths.insert(path);
-            report.downloaded += 1;
-            if key.starts_with("m/") {
-                report.meta_changed = true;
-            } else if let Some(rel) = key.strip_prefix("c/") {
-                report.downloaded_files.push(rel.to_string());
+            if !blocked_cliff {
+                if key.starts_with("c/") || key == "m/metadata.json" {
+                    if let Some(sc) = &existing {
+                        if let Ok(old) = fs::read(&sc.path) {
+                            if sha256_hex(&old) == sc.hash {
+                                // 历史备份已先落本地；云端历史上传失败不应阻断「下载覆盖本地」
+                                if let Err(e) = save_history(dav, &rt.id, local_state_dir, app, &key, &sc.hash, Some(&old), "强制下载前-本机", device_id).await {
+                                    eprintln!("[sync_engine] 强制下载前备份历史到云端失败 ({key}): {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                let path = write_local_key(rt, &key, &bytes)?;
+                record_written(&key, &path, &bytes, state, local_files);
+                kept_paths.insert(path);
+                report.downloaded += 1;
+                if key.starts_with("m/") {
+                    report.meta_changed = true;
+                } else if let Some(rel) = key.strip_prefix("c/") {
+                    report.downloaded_files.push(rel.to_string());
+                }
             }
         }
 
@@ -1732,7 +1771,34 @@ async fn sync_space(
                     continue;
                 }
                 // 远端覆盖本地前，把本机这一版放进版本历史；并发改同一篇时这就是被覆盖的那一版。
-                if key.starts_with("c/") {
+                if key == "m/metadata.json" {
+                    if let Some(sc) = local_files.get(&key).cloned() {
+                        if sc.hash != r.hash {
+                            if let Ok(old) = fs::read(&sc.path) {
+                                let local_md_count = local_files
+                                    .keys()
+                                    .filter(|k| k.starts_with("c/") && k.to_ascii_lowercase().ends_with(".md"))
+                                    .count();
+                                if let Ok(remote_bytes) = fetch_remote_file(&dav, &root_rel, &rt.id, app, &key, &r.hash).await {
+                                    if is_metadata_cliff_drop(&old, &remote_bytes, local_md_count) {
+                                        eprintln!("[sync_engine] 拦截到远端异常残缺 metadata.json，已保留并回传本地完整索引");
+                                        let rhash = sha256_hex(&remote_bytes);
+                                        let _ = save_history(&dav, &rt.id, &local_state_dir, app, &key, &rhash, Some(&remote_bytes), "云端异常索引-已拦截", &device_id).await;
+                                        let clock = next_clock(&mut state, candidate_clock, &mut used_clock);
+                                        let e = upload_local_entry(app, &dav, &root_rel, &rt.id, &mut state, &mut local_files, &key, clock, &device_id).await?;
+                                        state.base.insert(key.clone(), e.clone());
+                                        out.insert(key, e);
+                                        report.uploaded += 1;
+                                        continue;
+                                    }
+                                }
+                                if sha256_hex(&old) == sc.hash {
+                                    let _ = save_history(&dav, &rt.id, &local_state_dir, app, &key, &sc.hash, Some(&old), "云端更新前-本机", &device_id).await;
+                                }
+                            }
+                        }
+                    }
+                } else if key.starts_with("c/") {
                     if let Some(sc) = local_files.get(&key).cloned() {
                         if sc.hash != r.hash {
                             if let Ok(old) = fs::read(&sc.path) {
