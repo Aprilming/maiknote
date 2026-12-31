@@ -147,6 +147,12 @@ function clampFileTreeFontSize(size: unknown): number {
   return Math.min(FILE_TREE_FONT_SIZE_MAX, Math.max(FILE_TREE_FONT_SIZE_MIN, Math.round(value * 2) / 2))
 }
 
+function clampLiquidGlassIntensity(value: unknown): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return 60
+  return Math.round(Math.min(100, Math.max(0, n)))
+}
+
 /** 可选的自定义颜色：空字符串表示使用默认色，合法 hex 规范化为 #rrggbb */
 function normalizeOptionalHexColor(value: unknown): string {
   if (typeof value !== 'string') return ''
@@ -196,6 +202,8 @@ export interface AppSettings {
   sidebarColorLight: string // 亮色主题下笔记侧边栏自定义背景色（空字符串=默认）
   sidebarColorDark: string // 暗色主题下笔记侧边栏自定义背景色（空字符串=默认）
   sidebarFollowNoteColor: boolean // 侧边栏背景色是否跟随当前笔记背景色
+  sidebarLiquidGlass: boolean // 侧边栏是否启用类似 iOS Liquid Glass 的液体玻璃质感
+  sidebarLiquidGlassIntensity: number // 液体玻璃强度（0–100）
   noteLogoStyle: NoteLogoStyle // 笔记 Logo 风格：standard=标准圆角方块 / meego=MeeGo·N9 拟物
   noteLogoVariant: string // 笔记 Logo 配色预设 id
   ipApiUrl: string // IP 助手的出口 IP 查询地址，留空即用默认
@@ -264,6 +272,8 @@ export const useSettingStore = defineStore('setting', () => {
     sidebarColorLight: '',
     sidebarColorDark: '',
     sidebarFollowNoteColor: false,
+    sidebarLiquidGlass: false,
+    sidebarLiquidGlassIntensity: 60,
     noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
     noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
     ipApiUrl: DEFAULT_IP_API_URL,
@@ -340,6 +350,8 @@ export const useSettingStore = defineStore('setting', () => {
       : key === 'sidebarColorLight' ? normalizeOptionalHexColor(value)
       : key === 'sidebarColorDark' ? normalizeOptionalHexColor(value)
       : key === 'sidebarFollowNoteColor' ? Boolean(value)
+      : key === 'sidebarLiquidGlass' ? Boolean(value)
+      : key === 'sidebarLiquidGlassIntensity' ? clampLiquidGlassIntensity(value)
       : key === 'updateCheckFrequency' ? normalizeUpdateCheckFrequency(value)
       : key === 'ipApiUrl' ? String(value ?? '').trim()
       : key === 'noteLogoStyle' ? normalizeNoteLogoStyle(value)
@@ -396,6 +408,10 @@ export const useSettingStore = defineStore('setting', () => {
           sidebarColorLight: normalizeOptionalHexColor(parsed.sidebarColorLight ?? settings.value.sidebarColorLight),
           sidebarColorDark: normalizeOptionalHexColor(parsed.sidebarColorDark ?? settings.value.sidebarColorDark),
           sidebarFollowNoteColor: Boolean(parsed.sidebarFollowNoteColor ?? settings.value.sidebarFollowNoteColor),
+          sidebarLiquidGlass: Boolean(parsed.sidebarLiquidGlass ?? settings.value.sidebarLiquidGlass),
+          sidebarLiquidGlassIntensity: clampLiquidGlassIntensity(
+            parsed.sidebarLiquidGlassIntensity ?? settings.value.sidebarLiquidGlassIntensity,
+          ),
           updateCheckFrequency: normalizeUpdateCheckFrequency(parsed.updateCheckFrequency ?? settings.value.updateCheckFrequency),
           noteLogoStyle: normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
           noteLogoVariant: normalizeNoteLogoVariant(
@@ -498,6 +514,8 @@ export const useSettingStore = defineStore('setting', () => {
       sidebarColorLight: '',
       sidebarColorDark: '',
       sidebarFollowNoteColor: false,
+      sidebarLiquidGlass: false,
+      sidebarLiquidGlassIntensity: 60,
       noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
       noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
       ipApiUrl: DEFAULT_IP_API_URL,

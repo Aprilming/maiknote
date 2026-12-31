@@ -40,7 +40,7 @@ import Table from '@tiptap/extension-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
 import TableHeader from '@tiptap/extension-table-header'
-import { TextSelection, AllSelection } from 'prosemirror-state'
+import { EditorState, Selection, TextSelection, AllSelection } from 'prosemirror-state'
 import { useFileSystem } from '@/composables/useFileSystem'
 import { useI18n } from 'vue-i18n'
 import { SOURCE_TAB_INSERT_TEXT, createRichTabInsertText } from './tabInsert'
@@ -274,6 +274,8 @@ function loadHighlightCss(theme: string) {
 loadHighlightCss(settingStore.settings.codeTheme)
 
 const props = defineProps<{
+  noteId?: string
+  reloadToken?: number
   initialContent: string
   fontSize: number
   fontFamily: string
@@ -1507,17 +1509,19 @@ function handleCodeLangEsc(event: KeyboardEvent) {
    设置 → 个性化 → 块操作 打开后才启用，默认关闭。
    把手是 fixed 浮层，挂在 body 上，不写进 ProseMirror 文档：
    写进文档会抢走段落左侧的点击，空段落里还没法落光标。 */
-const BLOCK_HANDLE_GAP = 36
+const BLOCK_HANDLE_GAP = 46
 const BLOCK_HANDLE_HEIGHT = 24
-const BLOCK_MENU_WIDTH = 210
+const BLOCK_MENU_WIDTH = 216
 const BLOCK_MENU_OFFSET = 6
-const BLOCK_DRAG_THRESHOLD = 6
-const BLOCK_MENU_ESTIMATED_HEIGHT = 380
+const BLOCK_DRAG_THRESHOLD = 5
+const BLOCK_MENU_ESTIMATED_HEIGHT = 400
 // 鼠标从块上走向把手会穿过块间空隙，收起留一点缓冲，别一闪一闪
-const BLOCK_HANDLE_HIDE_DELAY = 140
+const BLOCK_HANDLE_HIDE_DELAY = 160
 // 拖到容器上下边缘这个范围内开始自动滚
-const BLOCK_AUTOSCROLL_ZONE = 56
-const BLOCK_AUTOSCROLL_MAX = 18
+const BLOCK_AUTOSCROLL_ZONE = 64
+const BLOCK_AUTOSCROLL_MAX = 20
+// 打字隐身后，鼠标至少移动该距离才重新唤醒把手（防触摸板微抖）
+const BLOCK_TYPING_WAKE_DIST = 6
 
 interface BlockAnchorState {
   pos: number
@@ -1526,6 +1530,7 @@ interface BlockAnchorState {
   left: number
   width: number
   typeName: string
+  headingLevel: number
 }
 
 // 拖动开始时给所有顶层块拍一张快照：拖动过程中文档不变，
@@ -1546,18 +1551,28 @@ const blockMenuEl = ref<HTMLElement | null>(null)
 const blockGhostEl = ref<HTMLElement | null>(null)
 const blockGhostInnerEl = ref<HTMLElement | null>(null)
 const blockAnchorType = ref('paragraph')
+const blockAnchorHeadingLevel = ref(0)
+const blockCanMoveUp = ref(false)
+const blockCanMoveDown = ref(false)
 const blockMenuOpen = ref(false)
 const blockMenuTop = ref(0)
 const blockMenuLeft = ref(0)
+const blockMenuActiveIndex = ref(-1)
 // 下面这些故意不走响应式：鼠标一动就得当场把把手摆好，
 // 交给 Vue 排队渲染会晚一帧，看起来就是"慢半拍"。
 let blockAnchorState: BlockAnchorState | null = null
+let blockHandleVisible = false
+let blockHighlightedEl: HTMLElement | null = null
+let blockGripHovered = false
+let blockHiddenByTyping = false
+let blockTypingMouseAnchor: { x: number; y: number } | null = null
 let blockDragFromPos: number | null = null
 let blockDragInsertPos: number | null = null
-let blockDragLineState: { top: number; left: number; width: number } | null = null
+let blockDragLineState: { top: number; left: number; width: number; smooth: boolean } | null = null
 let blockPointerDown: { x: number; y: number; pos: number } | null = null
 let blockDragSlots: BlockDragSlot[] | null = null
 let blockDragScrollStart = 0
+let blockDragGrabX = 0
 let blockDragGrabDy = 0
 let blockDragPointer = { x: 0, y: 0 }
 let blockDragNoop = false
@@ -1576,9 +1591,54 @@ const blockTypeItems = computed(() => [
   { value: 'codeBlock', label: t('blockMenu.codeBlock'), icon: 'i-mdi-code-tags' },
 ])
 
+interface BlockMenuNavAction {
+  key: string
+  disabled: boolean
+  run: () => void
+}
+
+const blockMenuNavActions = computed<BlockMenuNavAction[]>(() => [
+  ...blockTypeItems.value.map((item) => ({
+    key: 'type:' + item.value,
+    disabled: false,
+    run: () => applyBlockType(item.value),
+  })),
+  { key: 'moveUp', disabled: !blockCanMoveUp.value, run: () => moveBlockBy(-1) },
+  { key: 'moveDown', disabled: !blockCanMoveDown.value, run: () => moveBlockBy(1) },
+  { key: 'duplicate', disabled: false, run: () => duplicateBlock() },
+  { key: 'delete', disabled: false, run: () => deleteBlock() },
+])
+
+function isBlockMenuNavActive(key: string): boolean {
+  const idx = blockMenuActiveIndex.value
+  return idx >= 0 && blockMenuNavActions.value[idx]?.key === key
+}
+
+function setBlockMenuHoverKey(key: string) {
+  const idx = blockMenuNavActions.value.findIndex((a) => a.key === key && !a.disabled)
+  blockMenuActiveIndex.value = idx
+}
+
+function stepBlockMenuActive(delta: 1 | -1) {
+  const actions = blockMenuNavActions.value
+  const total = actions.length
+  if (total === 0) return
+  let idx = blockMenuActiveIndex.value
+  for (let i = 0; i < total; i++) {
+    idx = idx < 0 ? (delta > 0 ? 0 : total - 1) : (idx + delta + total) % total
+    if (!actions[idx].disabled) {
+      blockMenuActiveIndex.value = idx
+      return
+    }
+  }
+}
+
 function isBlockTypeActive(value: string): boolean {
   const name = blockAnchorType.value
   if (value === 'paragraph') return name === 'paragraph'
+  if (value === 'heading1') return name === 'heading' && blockAnchorHeadingLevel.value === 1
+  if (value === 'heading2') return name === 'heading' && blockAnchorHeadingLevel.value === 2
+  if (value === 'heading3') return name === 'heading' && blockAnchorHeadingLevel.value === 3
   if (value === 'bulletList') return name === 'bulletList'
   if (value === 'orderedList') return name === 'orderedList'
   if (value === 'taskList') return name === 'taskList'
@@ -1594,34 +1654,100 @@ function blockDomRect(pos: number): DOMRect | null {
   return dom instanceof HTMLElement ? dom.getBoundingClientRect() : null
 }
 
-// 鼠标坐标 → 最外层那个块。posAtCoords 会给"最近的块"，落在块间空隙里也不会丢；
-// 拿到的位置统一归一到顶层块起点，块内、块边界两种结果都能处理。
+// 鼠标坐标 → 最外层那个块：
+// 支持在左侧留白区直接上下滑动切块（像 Notion 一样把 X 夹进正文区采样），
+// 若刚好落在块间 margin 缝隙里再按纵坐标就近兜底。
 function resolveTopLevelBlock(clientX: number, clientY: number): { pos: number; node: any } | null {
   const ed = editor.value
   if (!ed || props.isLocked) return null
   const view = ed.view
   const root = view.dom as HTMLElement
   const rootRect = root.getBoundingClientRect()
+  const wrap = blockScrollContainer()
+  const clipRect = wrap ? wrap.getBoundingClientRect() : rootRect
   if (
     clientX < rootRect.left - 8 ||
     clientX > rootRect.right + 8 ||
-    clientY < rootRect.top - 8 ||
-    clientY > rootRect.bottom + 8
+    clientY < Math.max(rootRect.top - 8, clipRect.top) ||
+    clientY > Math.min(rootRect.bottom + 8, clipRect.bottom)
   ) {
     return null
   }
-  const hit = view.posAtCoords({ left: clientX, top: clientY })
-  if (!hit) return null
+  const style = window.getComputedStyle(root)
+  const padLeft = parseFloat(style.paddingLeft) || 0
+  const padRight = parseFloat(style.paddingRight) || 0
+  const contentLeft = rootRect.left + padLeft + 4
+  const contentRight = Math.max(contentLeft, rootRect.right - padRight - 4)
+  const probeX = Math.max(contentLeft, Math.min(clientX, contentRight))
+
   const doc = view.state.doc
-  const $pos = doc.resolve(Math.max(0, Math.min(hit.pos, doc.content.size)))
-  const pos = $pos.depth >= 1 ? $pos.before(1) : 0
-  const node = doc.nodeAt(pos)
-  return node ? { pos, node } : null
+  const hit = view.posAtCoords({ left: probeX, top: clientY })
+  if (hit) {
+    const $pos = doc.resolve(Math.max(0, Math.min(hit.pos, doc.content.size)))
+    const pos = $pos.depth >= 1 ? $pos.before(1) : 0
+    const node = doc.nodeAt(pos)
+    if (node) {
+      const rect = blockDomRect(pos)
+      if (rect && clientY >= rect.top - 18 && clientY <= rect.bottom + 18) {
+        return { pos, node }
+      }
+    }
+  }
+
+  // 兜底：鼠标恰好落在块间空隙时，按纵坐标找最近的顶层块
+  let bestPos = -1
+  let bestNode: any = null
+  let bestDist = 24
+  let pos = 0
+  for (let i = 0; i < doc.childCount; i++) {
+    const node = doc.child(i)
+    const rect = blockDomRect(pos)
+    if (rect) {
+      const dist = clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0
+      if (dist <= bestDist) {
+        bestDist = dist
+        bestPos = pos
+        bestNode = node
+        if (dist === 0) break
+      }
+    }
+    pos += node.nodeSize
+  }
+  return bestNode ? { pos: bestPos, node: bestNode } : null
 }
 
 // 直接改 style 把把手画上去：不等响应式，鼠标一动就是这一帧的位置
 function anchorWanted() {
   return !!blockAnchorState && blockMenuEnabled.value && !props.isLocked
+}
+
+function setBlockHighlight(pos: number | null) {
+  const nextEl = pos !== null ? blockDomNode(pos) : null
+  if (blockHighlightedEl && blockHighlightedEl !== nextEl) {
+    blockHighlightedEl.classList.remove('is-block-active-highlight')
+  }
+  if (nextEl) {
+    nextEl.classList.add('is-block-active-highlight')
+  }
+  blockHighlightedEl = nextEl
+}
+
+function syncBlockHighlight() {
+  if ((blockGripHovered || blockMenuOpen.value) && blockAnchorState && blockDragFromPos === null) {
+    setBlockHighlight(blockAnchorState.pos)
+  } else {
+    setBlockHighlight(null)
+  }
+}
+
+function onBlockGripEnter() {
+  blockGripHovered = true
+  syncBlockHighlight()
+}
+
+function onBlockGripLeave() {
+  blockGripHovered = false
+  syncBlockHighlight()
 }
 
 function setBlockHandleVisible(visible: boolean) {
@@ -1632,12 +1758,14 @@ function setBlockHandleVisible(visible: boolean) {
       clearTimeout(blockHideTimer)
       blockHideTimer = 0
     }
+    blockHandleVisible = true
     el.classList.add('is-visible')
     el.style.pointerEvents = 'auto'
     return
   }
+  blockHandleVisible = false
   el.style.pointerEvents = 'none'
-  el.classList.remove('is-visible')
+  el.classList.remove('is-visible', 'is-moving')
 }
 
 // 收起走延迟：鼠标在块与块之间穿行时把手别闪
@@ -1650,11 +1778,11 @@ function scheduleBlockHandleHide() {
   }, BLOCK_HANDLE_HIDE_DELAY)
 }
 
-function paintBlockHandle() {
+function paintBlockHandle(smooth = false) {
   const el = blockHandleEl.value
   if (!el) {
     // 浮层还没挂上（刚开开关/刚解锁），等下一帧补画一次，别死循环重试
-    if (anchorWanted()) nextTick(paintBlockHandle)
+    if (anchorWanted()) nextTick(() => paintBlockHandle(false))
     return
   }
   const anchor = blockAnchorState
@@ -1668,6 +1796,21 @@ function paintBlockHandle() {
     setBlockHandleVisible(false)
     return
   }
+  // 滚出编辑器可视区时收起把手，避免浮到标题栏/底部栏外穿帮
+  const wrap = blockScrollContainer()
+  if (wrap) {
+    const wr = wrap.getBoundingClientRect()
+    if (y + BLOCK_HANDLE_HEIGHT < wr.top + 4 || y > wr.bottom - 4) {
+      setBlockHandleVisible(false)
+      return
+    }
+  }
+  // 已可见且切换相邻块时启用平滑跟随；首次出现或页面滚动时瞬时落位，绝不滞后漂移
+  if (smooth && blockHandleVisible) {
+    el.classList.add('is-moving')
+  } else {
+    el.classList.remove('is-moving')
+  }
   el.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'
   setBlockHandleVisible(true)
 }
@@ -1678,7 +1821,13 @@ function paintBlockDropLine() {
   const line = blockDragLineState
   if (!line) {
     el.style.opacity = '0'
+    el.classList.remove('is-smooth')
     return
+  }
+  if (line.smooth && el.style.opacity === '1') {
+    el.classList.add('is-smooth')
+  } else {
+    el.classList.remove('is-smooth')
   }
   el.style.transform = 'translate3d(' + line.left + 'px,' + line.top + 'px,0)'
   el.style.width = line.width + 'px'
@@ -1690,21 +1839,111 @@ function blockDomNode(pos: number): HTMLElement | null {
   return dom instanceof HTMLElement ? dom : null
 }
 
-// 把手对齐到块的第一行：标题、引用这些块比正文高，按块顶对齐会看着偏上
-function blockHandleTop(dom: HTMLElement, rect: DOMRect) {
-  const lineHeight = parseFloat(window.getComputedStyle(dom).lineHeight)
-  const box =
-    Number.isFinite(lineHeight) && lineHeight > 0
-      ? Math.min(lineHeight, rect.height)
-      : Math.min(rect.height, BLOCK_HANDLE_HEIGHT)
-  const offset = Math.max(0, (Math.min(box, 48) - BLOCK_HANDLE_HEIGHT) / 2)
-  return rect.top + offset
+function resolveBlockFirstLineTarget(dom: HTMLElement): HTMLElement {
+  const tag = dom.tagName
+  if (tag === 'BLOCKQUOTE') {
+    const inner = dom.querySelector<HTMLElement>(
+      ':scope > p, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > ul > li > p, :scope > ol > li > p, :scope > pre'
+    )
+    return inner || dom
+  }
+  if (tag === 'UL' || tag === 'OL') {
+    const inner = dom.querySelector<HTMLElement>(':scope > li > div > p, :scope > li > p, :scope > li')
+    return inner || dom
+  }
+  if (tag === 'TABLE' || dom.classList.contains('tableWrapper')) {
+    const cell = dom.querySelector<HTMLElement>('th, td')
+    return cell || dom
+  }
+  return dom
 }
 
-function showBlockAnchor(pos: number, typeName: string) {
+function firstLineTextCenterY(el: HTMLElement, isPre: boolean): number | null {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node) {
+    const text = node.nodeValue || ''
+    if (text.length > 0) {
+      if (isPre) {
+        const nl = text.indexOf('\n')
+        const firstLine = nl === -1 ? text : text.slice(0, nl)
+        if (firstLine.length === 0) return null
+        const nonWs = firstLine.search(/\S/)
+        const idx = nonWs !== -1 ? nonWs : 0
+        const range = document.createRange()
+        range.setStart(node, idx)
+        range.setEnd(node, idx + 1)
+        const r = range.getClientRects()[0] || range.getBoundingClientRect()
+        if (r && r.height > 0) return (r.top + r.bottom) / 2
+        return null
+      }
+      const nonWs = text.search(/\S/)
+      if (nonWs !== -1) {
+        const range = document.createRange()
+        range.setStart(node, nonWs)
+        range.setEnd(node, nonWs + 1)
+        const r = range.getClientRects()[0] || range.getBoundingClientRect()
+        if (r && r.height > 0) return (r.top + r.bottom) / 2
+      }
+    }
+    node = walker.nextNode()
+  }
+  return null
+}
+
+// 把手与块第一行文字（或分割线）上下居中对齐：
+// 1. 优先用 Range 量第一行真实字符的渲染框中点，自动适配标题/引用/代码块/列表/表格的 padding、border 与字号
+// 2. 空行等无文本场景回退到内容区首行行盒中点（补齐 line-height: normal 的计算，且允许小行高/分割线的负偏移）
+function blockHandleTop(dom: HTMLElement, rect: DOMRect) {
+  if (dom.tagName === 'HR') {
+    return (rect.top + rect.bottom) / 2 - BLOCK_HANDLE_HEIGHT / 2
+  }
+
+  const target = resolveBlockFirstLineTarget(dom)
+  const isPre = target.tagName === 'PRE'
+
+  const textCenterY = firstLineTextCenterY(target, isPre)
+  if (textCenterY !== null) {
+    return textCenterY - BLOCK_HANDLE_HEIGHT / 2
+  }
+
+  // 纯图片块（无文本）
+  if (target.tagName === 'IMG' || target.querySelector('img')) {
+    const imgRect = target.tagName === 'IMG' ? rect : target.getBoundingClientRect()
+    return imgRect.height <= 48
+      ? (imgRect.top + imgRect.bottom) / 2 - BLOCK_HANDLE_HEIGHT / 2
+      : imgRect.top + 4
+  }
+
+  const targetRect = target === dom ? rect : target.getBoundingClientRect()
+  const boxStyle = window.getComputedStyle(target)
+  const codeEl = isPre ? target.querySelector<HTMLElement>('code') : null
+  const textStyle = codeEl ? window.getComputedStyle(codeEl) : boxStyle
+
+  const paddingTop = parseFloat(boxStyle.paddingTop) || 0
+  const paddingBottom = parseFloat(boxStyle.paddingBottom) || 0
+  const borderTop = parseFloat(boxStyle.borderTopWidth) || 0
+  const borderBottom = parseFloat(boxStyle.borderBottomWidth) || 0
+  const fontSize = parseFloat(textStyle.fontSize) || 16
+  const parsedLh = parseFloat(textStyle.lineHeight)
+  const lineHeight = Number.isFinite(parsedLh) && parsedLh > 0 ? parsedLh : fontSize * 1.35
+
+  const contentHeight = targetRect.height - paddingTop - paddingBottom - borderTop - borderBottom
+  const firstLineHeight = contentHeight > 0 ? Math.min(lineHeight, contentHeight) : lineHeight
+  const centerY = targetRect.top + borderTop + paddingTop + firstLineHeight / 2
+  return centerY - BLOCK_HANDLE_HEIGHT / 2
+}
+
+function showBlockAnchor(pos: number, typeName: string, options: { smooth?: boolean; headingLevel?: number } = {}) {
   const dom = blockDomNode(pos)
   if (!dom) return
   const rect = dom.getBoundingClientRect()
+  const ed = editor.value
+  let headingLevel = options.headingLevel ?? 0
+  if (!headingLevel && typeName === 'heading' && ed) {
+    const n = ed.state.doc.nodeAt(pos)
+    headingLevel = Number(n?.attrs?.level) || 0
+  }
   blockAnchorState = {
     pos,
     top: blockHandleTop(dom, rect),
@@ -1712,20 +1951,38 @@ function showBlockAnchor(pos: number, typeName: string) {
     left: rect.left,
     width: rect.width,
     typeName,
+    headingLevel,
   }
-  paintBlockHandle()
+  paintBlockHandle(!!options.smooth)
+  syncBlockHighlight()
   if (blockMenuOpen.value) placeBlockMenu()
 }
 
-function hideBlockAnchor() {
+function hideBlockAnchor(immediate = false) {
   blockAnchorState = null
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  blockGripHovered = false
+  setBlockHighlight(null)
+  if (blockMenuOpen.value) {
+    blockMenuOpen.value = false
+    blockMenuActiveIndex.value = -1
+  }
+  if (immediate) {
+    if (blockHideTimer) {
+      clearTimeout(blockHideTimer)
+      blockHideTimer = 0
+    }
+    setBlockHandleVisible(false)
+    return
+  }
   scheduleBlockHandleHide()
 }
 
 function refreshBlockAnchor() {
-  // 拖动中位置由拖动逻辑接管，不要再按旧坐标画一遍把手
-  if (blockDragFromPos !== null) return
+  // 拖动中滚轮/触摸板滚动页面时，实时同步落点线位置
+  if (blockDragFromPos !== null) {
+    updateBlockDropTarget(blockDragPointer.y, false)
+    return
+  }
   const anchor = blockAnchorState
   if (!anchor) return
   const ed = editor.value
@@ -1734,15 +1991,27 @@ function refreshBlockAnchor() {
     hideBlockAnchor()
     return
   }
-  showBlockAnchor(anchor.pos, node.type.name)
+  showBlockAnchor(anchor.pos, node.type.name, {
+    smooth: false,
+    headingLevel: Number(node.attrs?.level) || 0,
+  })
 }
 
 function openBlockMenu() {
   if (!blockAnchorState) return
   blockMenuOpen.value = true
+  blockMenuActiveIndex.value = -1
+  syncBlockHighlight()
   placeBlockMenu()
   // 第一帧菜单还没量到高度，量到后再夹一次位置
   nextTick(placeBlockMenu)
+}
+
+function closeBlockMenu() {
+  if (!blockMenuOpen.value) return
+  blockMenuOpen.value = false
+  blockMenuActiveIndex.value = -1
+  syncBlockHighlight()
 }
 
 // 菜单贴到把手下方；放不下就翻到上面，并夹在窗口内
@@ -1750,13 +2019,21 @@ function placeBlockMenu() {
   if (!blockMenuOpen.value) return
   const anchor = blockAnchorState
   if (!anchor) {
-    blockMenuOpen.value = false
+    closeBlockMenu()
     return
+  }
+  const ed = editor.value
+  if (ed) {
+    const doc = ed.state.doc
+    const $pos = doc.resolve(Math.max(0, Math.min(anchor.pos, doc.content.size)))
+    const idx = $pos.depth >= 1 ? $pos.index(0) : 0
+    blockCanMoveUp.value = idx > 0
+    blockCanMoveDown.value = idx < doc.childCount - 1
   }
   const el = blockMenuEl.value
   const height = el?.offsetHeight || BLOCK_MENU_ESTIMATED_HEIGHT
   const width = el?.offsetWidth || BLOCK_MENU_WIDTH
-  const left = Math.max(8, Math.min(Math.round(anchor.left) - 6, window.innerWidth - width - 8))
+  const left = Math.max(8, Math.min(Math.round(anchor.left - BLOCK_HANDLE_GAP), window.innerWidth - width - 8))
   const below = Math.round(anchor.top) + BLOCK_HANDLE_HEIGHT + BLOCK_MENU_OFFSET
   const above = Math.round(anchor.top) - height - BLOCK_MENU_OFFSET
   let top = below
@@ -1766,6 +2043,7 @@ function placeBlockMenu() {
   blockMenuLeft.value = left
   blockMenuTop.value = top
   blockAnchorType.value = anchor.typeName
+  blockAnchorHeadingLevel.value = anchor.headingLevel
 }
 
 function startBlockDrag(event: MouseEvent) {
@@ -1835,16 +2113,17 @@ function clearDragGhost() {
   if (inner) inner.innerHTML = ''
 }
 
-// 幽灵块跟手：抓把手哪个位置，松手前就保持哪个相对位置
-// 横向不动：块只在纵向换位置，跟着鼠标左右飘反而晕
-function updateDragGhost(_clientX: number, clientY: number) {
+// 幽灵块跟手：纵向 1:1 紧跟抓点，横向带轻微物理阻尼（±18px），既有抓取质感又不会满屏乱飘
+function updateDragGhost(clientX: number, clientY: number) {
   const el = blockGhostEl.value
   const slots = blockDragSlots
   if (!el || !slots || blockDragFromPos === null) return
   const slot = slots.find((s) => s.pos === blockDragFromPos)
   if (!slot) return
+  const dampX = Math.max(-18, Math.min(18, (clientX - blockDragGrabX) * 0.25))
   el.style.width = Math.round(slot.width) + 'px'
-  el.style.transform = 'translate3d(' + Math.round(slot.left) + 'px,' + Math.round(clientY - blockDragGrabDy) + 'px,0)'
+  el.style.transform =
+    'translate3d(' + Math.round(slot.left + dampX) + 'px,' + Math.round(clientY - blockDragGrabDy) + 'px,0)'
 }
 
 function beginBlockDrag(event: MouseEvent) {
@@ -1856,21 +2135,24 @@ function beginBlockDrag(event: MouseEvent) {
   blockDragNoop = false
   blockDragSlots = snapshotBlockSlots()
   blockDragScrollStart = wrap ? wrap.scrollTop : 0
-  blockDragGrabDy = rect ? Math.max(0, Math.min(rect.height, event.clientY - rect.top)) : BLOCK_HANDLE_HEIGHT / 2
+  blockDragGrabX = event.clientX
+  blockDragGrabDy = rect ? Math.max(0, Math.min(Math.min(rect.height, 220), event.clientY - rect.top)) : BLOCK_HANDLE_HEIGHT / 2
   blockDragPointer = { x: event.clientX, y: event.clientY }
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
+  blockGripHovered = false
+  setBlockHighlight(null)
   // 拖动期间把手退场，反馈交给幽灵块和落点线
   setBlockHandleVisible(false)
   setDragSourceDim(anchor.pos, true)
   buildDragGhost(anchor.pos)
   updateDragGhost(event.clientX, event.clientY)
-  updateBlockDropTarget(event.clientY)
+  updateBlockDropTarget(event.clientY, false)
   document.body.classList.add('block-dragging')
   startBlockAutoScroll()
 }
 
-// 落点只用快照 + 滚动差值算，鼠标甩到窗口外也不会丢
-function updateBlockDropTarget(clientY: number) {
+// 落点只用快照 + 滚动差值算，鼠标甩到窗口外也不会丢；落点线精准画在两块之间的中缝
+function updateBlockDropTarget(clientY: number, smoothLine = true) {
   const ed = editor.value
   const from = blockDragFromPos
   const slots = blockDragSlots
@@ -1882,17 +2164,28 @@ function updateBlockDropTarget(clientY: number) {
   let insertPos = 0
   let lineTop: number | null = null
   let ref: BlockDragSlot | null = null
-  for (const slot of slots) {
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]
     const top = slot.top + shift
     const bottom = slot.bottom + shift
     if (clientY < (top + bottom) / 2) {
       insertPos = slot.pos
-      lineTop = top
+      if (i > 0) {
+        const prevBottom = slots[i - 1].bottom + shift
+        lineTop = (prevBottom + top) / 2
+      } else {
+        lineTop = top - 4
+      }
       ref = slot
       break
     }
     insertPos = slot.pos + slot.size
-    lineTop = bottom
+    if (i < slots.length - 1) {
+      const nextTop = slots[i + 1].top + shift
+      lineTop = (bottom + nextTop) / 2
+    } else {
+      lineTop = bottom + 4
+    }
     ref = slot
   }
   if (lineTop === null || !ref) return
@@ -1901,11 +2194,11 @@ function updateBlockDropTarget(clientY: number) {
   blockDragNoop = insertPos === from || insertPos === from + node.nodeSize
   blockDragLineState = blockDragNoop
     ? null
-    : { top: Math.round(lineTop) - 1, left: Math.round(ref.left), width: Math.round(ref.width) }
+    : { top: Math.round(lineTop) - 1, left: Math.round(ref.left), width: Math.round(ref.width), smooth: smoothLine }
   paintBlockDropLine()
 }
 
-// 拖到容器上下边缘自动滚，长笔记里才拖得动
+// 拖到容器上下边缘自动滚，采用二次缓动加速曲线，长笔记拖动顺滑可控
 function startBlockAutoScroll() {
   if (blockAutoScrollRaf) return
   blockAutoScrollRaf = requestAnimationFrame(stepBlockAutoScroll)
@@ -1927,9 +2220,11 @@ function stepBlockAutoScroll() {
     const y = blockDragPointer.y
     let dy = 0
     if (y < rect.top + BLOCK_AUTOSCROLL_ZONE) {
-      dy = -Math.min(BLOCK_AUTOSCROLL_MAX, Math.ceil((rect.top + BLOCK_AUTOSCROLL_ZONE - y) / 3))
+      const ratio = Math.min(1, Math.max(0, (rect.top + BLOCK_AUTOSCROLL_ZONE - y) / BLOCK_AUTOSCROLL_ZONE))
+      dy = -Math.max(2, Math.round(ratio * ratio * BLOCK_AUTOSCROLL_MAX))
     } else if (y > rect.bottom - BLOCK_AUTOSCROLL_ZONE) {
-      dy = Math.min(BLOCK_AUTOSCROLL_MAX, Math.ceil((y - (rect.bottom - BLOCK_AUTOSCROLL_ZONE)) / 3))
+      const ratio = Math.min(1, Math.max(0, (y - (rect.bottom - BLOCK_AUTOSCROLL_ZONE)) / BLOCK_AUTOSCROLL_ZONE))
+      dy = Math.max(2, Math.round(ratio * ratio * BLOCK_AUTOSCROLL_MAX))
     }
     if (dy !== 0) {
       const before = wrap.scrollTop
@@ -1938,7 +2233,7 @@ function stepBlockAutoScroll() {
     }
   }
   if (scrolled) {
-    updateBlockDropTarget(blockDragPointer.y)
+    updateBlockDropTarget(blockDragPointer.y, false)
     updateDragGhost(blockDragPointer.x, blockDragPointer.y)
   }
   blockAutoScrollRaf = requestAnimationFrame(stepBlockAutoScroll)
@@ -1964,7 +2259,7 @@ function finishBlockDrag() {
   if (pointer && from === null) {
     // 只是点了一下把手，没拖动 → 开合块菜单
     if (blockMenuOpen.value) {
-      blockMenuOpen.value = false
+      closeBlockMenu()
       return
     }
     openBlockMenu()
@@ -1972,9 +2267,9 @@ function finishBlockDrag() {
   }
   if (from === null) return
   if (insertPos === null || noop) {
-    // 拖回原地：闪一下，别让人以为没反应
+    // 拖回原地：把把手放回原位并轻微闪一下反馈
     const node = editor.value?.state.doc.nodeAt(from)
-    if (node) showBlockAnchor(from, node.type.name)
+    if (node) showBlockAnchor(from, node.type.name, { smooth: false })
     flashBlock(from)
     return
   }
@@ -1985,7 +2280,7 @@ function finishBlockDrag() {
   }
   // 没搬成（位置非法之类）也要把把手放回来，别让它凭空消失
   const node = editor.value?.state.doc.nodeAt(from)
-  if (node) showBlockAnchor(from, node.type.name)
+  if (node) showBlockAnchor(from, node.type.name, { smooth: false })
 }
 
 function handleBlockPointerMove(event: MouseEvent) {
@@ -1995,6 +2290,20 @@ function handleBlockPointerMove(event: MouseEvent) {
   }
   if (props.isLocked) return
   blockDragPointer = { x: event.clientX, y: event.clientY }
+  // 打字自动隐身后，需要鼠标真实移动一段距离再唤醒，防止触摸板微抖误显
+  if (blockHiddenByTyping && !blockPointerDown && blockDragFromPos === null) {
+    if (!blockTypingMouseAnchor) {
+      blockTypingMouseAnchor = { x: event.clientX, y: event.clientY }
+      return
+    }
+    const mdx = event.clientX - blockTypingMouseAnchor.x
+    const mdy = event.clientY - blockTypingMouseAnchor.y
+    if (mdx * mdx + mdy * mdy < BLOCK_TYPING_WAKE_DIST * BLOCK_TYPING_WAKE_DIST) {
+      return
+    }
+    blockHiddenByTyping = false
+    blockTypingMouseAnchor = null
+  }
   // 按住把手拖动 = 调整块顺序
   if (blockPointerDown && blockDragFromPos === null) {
     const dx = event.clientX - blockPointerDown.x
@@ -2003,37 +2312,43 @@ function handleBlockPointerMove(event: MouseEvent) {
   }
   if (blockDragFromPos !== null) {
     updateDragGhost(event.clientX, event.clientY)
-    updateBlockDropTarget(event.clientY)
+    updateBlockDropTarget(event.clientY, true)
     return
   }
   if (blockPointerDown) return
   if (blockMenuOpen.value) return
   // 在正文里拉选文字的时候把手让开
   if (event.buttons !== 0) {
-    if (blockAnchorState) hideBlockAnchor()
+    if (blockAnchorState) hideBlockAnchor(true)
     return
   }
   const target = event.target instanceof Element ? event.target : null
   if (target && target.closest('.block-handle, .block-menu')) return
-  // 沿着左侧留白走向把手的路上，把手别先消失
-  if (isInBlockHandleGutter(event.clientX, event.clientY)) return
+  // 沿着当前把手水平走廊移向把手时保持锁定；但在左侧留白区上下滑跨块时照常切到新块
+  if (isInBlockHandleCorridor(event.clientX, event.clientY)) return
   const hit = resolveTopLevelBlock(event.clientX, event.clientY)
   if (!hit) {
     if (blockAnchorState) hideBlockAnchor()
     return
   }
-  if (blockAnchorState && blockAnchorState.pos === hit.pos) return
-  showBlockAnchor(hit.pos, hit.node.type.name)
+  if (blockAnchorState && blockAnchorState.pos === hit.pos) {
+    if (!blockHandleVisible) paintBlockHandle(false)
+    return
+  }
+  showBlockAnchor(hit.pos, hit.node.type.name, {
+    smooth: true,
+    headingLevel: Number(hit.node.attrs?.level) || 0,
+  })
 }
 
-function isInBlockHandleGutter(clientX: number, clientY: number) {
+function isInBlockHandleCorridor(clientX: number, clientY: number) {
   const anchor = blockAnchorState
-  if (!anchor) return false
+  if (!anchor || !blockHandleVisible) return false
   return (
     clientX >= anchor.left - BLOCK_HANDLE_GAP - 6 &&
     clientX <= anchor.left + 4 &&
-    clientY >= anchor.top - 8 &&
-    clientY <= anchor.bottom + 6
+    clientY >= anchor.top - 4 &&
+    clientY <= anchor.top + BLOCK_HANDLE_HEIGHT + 4
   )
 }
 
@@ -2063,40 +2378,68 @@ function handleBlockGlobalMouseDown(event: MouseEvent) {
   if (!blockMenuOpen.value) return
   const target = event.target instanceof Element ? event.target : null
   if (target && target.closest('.block-menu, .block-handle')) return
-  blockMenuOpen.value = false
+  closeBlockMenu()
 }
 
-function insertBlockBelow() {
+function insertBlockBelow(event?: MouseEvent) {
   const ed = editor.value
   const anchor = blockAnchorState
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
   if (!ed || !anchor) return
   const node = ed.state.doc.nodeAt(anchor.pos)
   if (!node) return
-  const insertAt = anchor.pos + node.nodeSize
-  ed.chain().focus().insertContentAt(insertAt, { type: 'paragraph' }).run()
-  nextTick(() => showBlockAnchor(insertAt, 'paragraph'))
+  // Notion 同款：直接点击在下方插入，按住 Option/Alt 点击在上方插入
+  const insertAbove = !!event?.altKey
+  const insertAt = insertAbove ? anchor.pos : anchor.pos + node.nodeSize
+  ed.chain().focus().insertContentAt(insertAt, { type: 'paragraph' }).setTextSelection(insertAt + 1).run()
+  nextTick(() => showBlockAnchor(insertAt, 'paragraph', { smooth: true }))
 }
 
 function applyBlockType(type: string) {
   const ed = editor.value
   const anchor = blockAnchorState
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
   if (!ed || !anchor) return
   const node = ed.state.doc.nodeAt(anchor.pos)
   if (!node) return
   const name = node.type.name
+  const currentLevel = Number(node.attrs?.level) || 0
   if (['paragraph', 'heading', 'bulletList', 'orderedList', 'taskList', 'blockquote', 'codeBlock'].indexOf(name) < 0) {
     showToast(t('blockMenu.convertFailed'))
     return
   }
+  // 已经是目标类型，直接跳过
+  if (
+    (type === 'paragraph' && name === 'paragraph') ||
+    (type === 'heading1' && name === 'heading' && currentLevel === 1) ||
+    (type === 'heading2' && name === 'heading' && currentLevel === 2) ||
+    (type === 'heading3' && name === 'heading' && currentLevel === 3) ||
+    (type === 'bulletList' && name === 'bulletList') ||
+    (type === 'orderedList' && name === 'orderedList') ||
+    (type === 'taskList' && name === 'taskList') ||
+    (type === 'quote' && name === 'blockquote') ||
+    (type === 'codeBlock' && name === 'codeBlock')
+  ) {
+    return
+  }
+
   const range = { from: anchor.pos + 1, to: anchor.pos + node.nodeSize - 1 }
   let chain = ed.chain().focus().setTextSelection(range)
+
+  // 从代码块/引用/列表互转时，先干净解包为段落再套新格式，避免 Tiptap 链式转换失败
+  if (name === 'codeBlock') {
+    chain = chain.toggleCodeBlock()
+  } else if (name === 'blockquote' && type !== 'quote') {
+    chain = chain.toggleBlockquote()
+  } else if (name === 'bulletList' && type !== 'bulletList') {
+    chain = chain.toggleBulletList()
+  } else if (name === 'orderedList' && type !== 'orderedList') {
+    chain = chain.toggleOrderedList()
+  } else if (name === 'taskList' && type !== 'taskList') {
+    chain = chain.toggleTaskList()
+  }
+
   if (type === 'paragraph') {
-    if (name === 'bulletList') chain = chain.toggleBulletList()
-    else if (name === 'orderedList') chain = chain.toggleOrderedList()
-    else if (name === 'taskList') chain = chain.toggleTaskList()
-    else if (name === 'blockquote') chain = chain.toggleBlockquote()
     chain = chain.setParagraph()
   } else if (type === 'heading1') {
     chain = chain.setHeading({ level: 1 })
@@ -2105,21 +2448,17 @@ function applyBlockType(type: string) {
   } else if (type === 'heading3') {
     chain = chain.setHeading({ level: 3 })
   } else if (type === 'bulletList') {
-    if (name === 'bulletList') return
     chain = chain.toggleBulletList()
   } else if (type === 'orderedList') {
-    if (name === 'orderedList') return
     chain = chain.toggleOrderedList()
   } else if (type === 'taskList') {
-    if (name === 'taskList') return
     chain = chain.toggleTaskList()
   } else if (type === 'quote') {
-    if (name === 'blockquote') return
     chain = chain.toggleBlockquote()
   } else if (type === 'codeBlock') {
-    if (name === 'codeBlock') return
     chain = chain.toggleCodeBlock()
   }
+
   if (!chain.run()) {
     showToast(t('blockMenu.convertFailed'))
     return
@@ -2127,7 +2466,12 @@ function applyBlockType(type: string) {
   // 换完类型块的高度变了，把手要在新坐标上重画，别当场消失
   nextTick(() => {
     const n = editor.value?.state.doc.nodeAt(anchor.pos)
-    if (n) showBlockAnchor(anchor.pos, n.type.name)
+    if (n) {
+      showBlockAnchor(anchor.pos, n.type.name, {
+        smooth: true,
+        headingLevel: Number(n.attrs?.level) || 0,
+      })
+    }
   })
 }
 
@@ -2142,6 +2486,7 @@ function moveBlockTo(from: number, insertPos: number): number | null {
   if (insertPos > from && insertPos < to) return null
   if (insertPos === from || insertPos === to) return null
   const typeName = node.type.name
+  const headingLevel = Number(node.attrs?.level) || 0
   const tr = view.state.tr
   const slice = tr.doc.slice(from, to)
   tr.delete(from, to)
@@ -2149,14 +2494,14 @@ function moveBlockTo(from: number, insertPos: number): number | null {
   tr.replace(target, target, slice)
   view.dispatch(tr)
   // 位置变了，把手得跟到新坐标上，否则会停在被顶过来的那一块旁边
-  nextTick(() => showBlockAnchor(target, typeName))
+  nextTick(() => showBlockAnchor(target, typeName, { smooth: false, headingLevel }))
   return target
 }
 
 function moveBlockBy(delta: number) {
   const ed = editor.value
   const anchor = blockAnchorState
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
   if (!ed || !anchor) return
   const doc = ed.state.doc
   const node = doc.nodeAt(anchor.pos)
@@ -2167,13 +2512,14 @@ function moveBlockBy(delta: number) {
   if (targetIndex < 0 || targetIndex >= doc.childCount) return
   const sibling = doc.child(targetIndex)
   const insertPos = delta < 0 ? anchor.pos - sibling.nodeSize : anchor.pos + node.nodeSize + sibling.nodeSize
-  moveBlockTo(anchor.pos, insertPos)
+  const moved = moveBlockTo(anchor.pos, insertPos)
+  if (moved !== null) flashBlock(moved)
 }
 
 function duplicateBlock() {
   const ed = editor.value
   const anchor = blockAnchorState
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
   if (!ed || !anchor) return
   const node = ed.state.doc.nodeAt(anchor.pos)
   if (!node) return
@@ -2181,13 +2527,19 @@ function duplicateBlock() {
   const insertAt = anchor.pos + node.nodeSize
   tr.insert(insertAt, node.copy(node.content))
   ed.view.dispatch(tr)
-  nextTick(() => showBlockAnchor(insertAt, node.type.name))
+  nextTick(() => {
+    showBlockAnchor(insertAt, node.type.name, {
+      smooth: true,
+      headingLevel: Number(node.attrs?.level) || 0,
+    })
+    flashBlock(insertAt)
+  })
 }
 
 function deleteBlock() {
   const ed = editor.value
   const anchor = blockAnchorState
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+  closeBlockMenu()
   if (!ed || !anchor) return
   const state = ed.state
   const view = ed.view
@@ -2198,23 +2550,70 @@ function deleteBlock() {
       ? state.tr.delete(anchor.pos + 1, anchor.pos + node.nodeSize - 1)
       : state.tr.delete(anchor.pos, anchor.pos + node.nodeSize)
   view.dispatch(tr)
-  hideBlockAnchor()
+  hideBlockAnchor(true)
 }
 
 function handleBlockKeyDown(event: KeyboardEvent) {
-  if (event.key !== 'Escape') return
-  // 拖到一半反悔：原地放下，文档一个字都不改
-  if (blockDragFromPos !== null || blockPointerDown) {
-    const anchor = blockAnchorState
-    cancelBlockDrag()
-    if (anchor) {
-      const node = editor.value?.state.doc.nodeAt(anchor.pos)
-      if (node) showBlockAnchor(anchor.pos, node.type.name)
+  if (event.key === 'Escape') {
+    // 拖到一半反悔：原地放下，文档一个字都不改
+    if (blockDragFromPos !== null || blockPointerDown) {
+      const anchor = blockAnchorState
+      cancelBlockDrag()
+      if (anchor) {
+        const node = editor.value?.state.doc.nodeAt(anchor.pos)
+        if (node) showBlockAnchor(anchor.pos, node.type.name, { smooth: false })
+      }
+      event.preventDefault()
+      return
     }
-    event.preventDefault()
+    if (blockMenuOpen.value) {
+      closeBlockMenu()
+      event.preventDefault()
+    }
     return
   }
-  if (blockMenuOpen.value) blockMenuOpen.value = false
+
+  // 块菜单打开时支持键盘上下导航与回车确认
+  if (blockMenuOpen.value) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      stepBlockMenuActive(1)
+      return
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      stepBlockMenuActive(-1)
+      return
+    }
+    if (event.key === 'Enter' && blockMenuActiveIndex.value >= 0) {
+      const action = blockMenuNavActions.value[blockMenuActiveIndex.value]
+      if (action && !action.disabled) {
+        event.preventDefault()
+        action.run()
+      }
+      return
+    }
+    return
+  }
+
+  // Notion 沉浸式写作：正文打字时自动收起把手，避免左侧图标分心
+  if (
+    blockAnchorState &&
+    blockDragFromPos === null &&
+    !blockPointerDown &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    (event.key.length === 1 || event.key === 'Enter' || event.key === 'Backspace' || event.key === 'Delete' || event.key === 'Tab')
+  ) {
+    const activeEl = document.activeElement
+    const editorDom = editor.value?.view.dom
+    if (editorDom && activeEl && (activeEl === editorDom || editorDom.contains(activeEl))) {
+      blockHiddenByTyping = true
+      blockTypingMouseAnchor = null
+      hideBlockAnchor(true)
+    }
+  }
 }
 
 function bindBlockMenuListeners() {
@@ -2242,7 +2641,9 @@ function unbindBlockMenuListeners() {
   blockDragInsertPos = null
   blockDragLineState = null
   blockAnchorState = null
-  paintBlockHandle()
+  blockGripHovered = false
+  setBlockHighlight(null)
+  paintBlockHandle(false)
   paintBlockDropLine()
   document.body.classList.remove('block-dragging')
 }
@@ -2853,13 +3254,80 @@ const serializeSelectionToMarkdown = (slice: any): string => {
   return markdownForClipboard(normalizeMarkdown(ed.storage.markdown.serializer.serialize(slice.content)))
 }
 
+// 切换笔记或外部强制重载时，通过 Tiptap 官方 setContent 原地替换文档：
+// 复用整个 Tiptap / ProseMirror 实例、所有扩展与 Vue 组件 DOM，避免销毁重建卡顿，
+// 同时保持所有插件（BubbleMenu / Table / Lowlight / WikiLink 等）状态与生命周期完全一致。
+function resetDocument(markdown: string) {
+  const ed = editor.value
+  if (!ed || ed.isDestroyed) return
+
+  // 清理所有 IME 瞬态，防止旧笔记延迟 120ms 的 emit 串写到新笔记
+  if (imeUpdateTimer) {
+    clearTimeout(imeUpdateTimer)
+    imeUpdateTimer = null
+  }
+  pendingImeUpdate = false
+  imeCompositionStart = null
+  imeCompositionText = ''
+  imeHandledFinalCommit = false
+  imeSawCommitBoundary = false
+  imeSuppressCleanupUntil = 0
+  imeCodeBlockGuard = null
+
+  // 收起所有编辑态浮层
+  hideContextMenu()
+  closeBlockMenu()
+  hideBlockAnchor(true)
+  closeCodeLangPill()
+  closeLinkPanel()
+  if (aiPreviewVisible.value) closeAiPreview()
+
+  lastEmittedMarkdown = markdown
+
+  try {
+    const renderedMarkdown = markdownImagesForRender(markdown, contentBasePath())
+    ed.commands.setContent(renderedMarkdown, false)
+    // setContent 的整文档替换会进入 prosemirror-history；复用同一个编辑器实例时，
+    // 切到新笔记后按 Cmd+Z 会把上一笔记的内容恢复到当前笔记。用全新的 EditorState
+    // 重建所有插件状态（含撤销栈），文档内容保持刚设置好的新笔记。
+    const currentState = ed.state
+    const freshState = EditorState.create({
+      schema: currentState.schema,
+      doc: currentState.doc,
+      selection: Selection.atStart(currentState.doc),
+      plugins: currentState.plugins,
+    })
+    ed.view.updateState(freshState)
+    // @tiptap/vue-3 的 editor.state 读的是内部 reactiveState，需要同步否则 Vue 侧状态滞后
+    const reactiveState = (ed as any).reactiveState
+    if (reactiveState) reactiveState.value = freshState
+  } catch (e) {
+    console.error('[TiptapEditor] resetDocument failed:', e)
+  }
+
+  // 滚动条归零并刷新代码块语言按钮
+  const wrapper = ed.view?.dom?.closest('.tiptap-wrapper') as HTMLElement | null
+  if (wrapper) wrapper.scrollTop = 0
+  scheduleCodeLangSync()
+}
+
+// 切换笔记 / 外部强制重载（标题栏改名、重试读取成功）
+watch(
+  () => [props.noteId, props.reloadToken] as const,
+  ([newId, newToken], [oldId, oldToken]) => {
+    if (newId === oldId && newToken === oldToken) return
+    resetDocument(props.initialContent)
+  },
+)
+
 watch(() => props.initialContent, (newContent) => {
   // 自己 emit 出去的内容（lastEmittedMarkdown）即为当前编辑器状态，直接跳过，
-  // 避免每次输入都再做一次全量序列化比较
+  // 避免每次输入或刚切换笔记时再做一次全量序列化比较
   if (editor.value && !isImeEditing() && newContent !== lastEmittedMarkdown) {
     const current = getNormalizedMarkdown()
     if (newContent !== current) {
-      editor.value.commands.setContent(markdownImagesForRender(newContent, contentBasePath()))
+      lastEmittedMarkdown = newContent
+      editor.value.commands.setContent(markdownImagesForRender(newContent, contentBasePath()), false)
     }
   }
 })
@@ -2894,8 +3362,11 @@ watch(() => settingStore.settings.linkPreviewEnabled, () => {
 })
 
 onMounted(async () => {
-  await assistantsStore.loadAssistants()
-  // 从 iCloud 同步 AI 配置到设置
+  // 助手与 AI 配置只做应用级首次加载，避免切回编辑器时反复读 iCloud 与钥匙串；
+  // 但每次挂载都要把内存里的配置同步到 settingStore（WebDAV 同步可能已更新 assistantsStore）
+  if (!assistantsStore.isLoaded) {
+    await assistantsStore.loadAssistants()
+  }
   if (assistantsStore.aiConfigExists) {
     settingStore.settings.aiUrl = assistantsStore.aiUrl
     settingStore.settings.aiKey = assistantsStore.aiKey
@@ -3331,9 +3802,9 @@ defineExpose({
         <button
           type="button"
           class="block-handle-btn"
-          :title="$t('blockMenu.insertBelow')"
+          :data-tip="$t('blockMenu.insertBelow')"
           @mousedown.prevent
-          @click.stop="insertBlockBelow"
+          @click.stop="insertBlockBelow($event)"
         >
           <i class="i-mdi-plus"></i>
         </button>
@@ -3341,7 +3812,9 @@ defineExpose({
           type="button"
           class="block-handle-btn block-handle-grip"
           :class="{ 'is-open': blockMenuOpen }"
-          :title="$t('blockMenu.openMenu')"
+          :data-tip="$t('blockMenu.openMenu')"
+          @mouseenter="onBlockGripEnter"
+          @mouseleave="onBlockGripLeave"
           @mousedown.stop.prevent="startBlockDrag"
         >
           <i class="i-mdi-drag-vertical"></i>
@@ -3368,29 +3841,66 @@ defineExpose({
           :key="item.value"
           type="button"
           class="block-menu-item"
-          :class="{ 'is-active': isBlockTypeActive(item.value) }"
+          :class="{
+            'is-active': isBlockTypeActive(item.value),
+            'is-focused': isBlockMenuNavActive('type:' + item.value),
+          }"
+          @mouseenter="setBlockMenuHoverKey('type:' + item.value)"
           @click.stop="applyBlockType(item.value)"
         >
           <i :class="item.icon"></i>
-          <span>{{ item.label }}</span>
+          <span class="block-menu-label">{{ item.label }}</span>
+          <i v-if="isBlockTypeActive(item.value)" class="i-mdi-check block-menu-check"></i>
         </button>
         <div class="block-menu-sep"></div>
-        <button type="button" class="block-menu-item" @click.stop="moveBlockBy(-1)">
+        <button
+          type="button"
+          class="block-menu-item"
+          :class="{
+            'is-disabled': !blockCanMoveUp,
+            'is-focused': isBlockMenuNavActive('moveUp'),
+          }"
+          :disabled="!blockCanMoveUp"
+          @mouseenter="setBlockMenuHoverKey('moveUp')"
+          @click.stop="moveBlockBy(-1)"
+        >
           <i class="i-mdi-arrow-up"></i>
-          <span>{{ $t('blockMenu.moveUp') }}</span>
+          <span class="block-menu-label">{{ $t('blockMenu.moveUp') }}</span>
         </button>
-        <button type="button" class="block-menu-item" @click.stop="moveBlockBy(1)">
+        <button
+          type="button"
+          class="block-menu-item"
+          :class="{
+            'is-disabled': !blockCanMoveDown,
+            'is-focused': isBlockMenuNavActive('moveDown'),
+          }"
+          :disabled="!blockCanMoveDown"
+          @mouseenter="setBlockMenuHoverKey('moveDown')"
+          @click.stop="moveBlockBy(1)"
+        >
           <i class="i-mdi-arrow-down"></i>
-          <span>{{ $t('blockMenu.moveDown') }}</span>
+          <span class="block-menu-label">{{ $t('blockMenu.moveDown') }}</span>
         </button>
-        <button type="button" class="block-menu-item" @click.stop="duplicateBlock">
+        <button
+          type="button"
+          class="block-menu-item"
+          :class="{ 'is-focused': isBlockMenuNavActive('duplicate') }"
+          @mouseenter="setBlockMenuHoverKey('duplicate')"
+          @click.stop="duplicateBlock"
+        >
           <i class="i-mdi-content-duplicate"></i>
-          <span>{{ $t('blockMenu.duplicate') }}</span>
+          <span class="block-menu-label">{{ $t('blockMenu.duplicate') }}</span>
         </button>
         <div class="block-menu-sep"></div>
-        <button type="button" class="block-menu-item block-menu-item--danger" @click.stop="deleteBlock">
+        <button
+          type="button"
+          class="block-menu-item block-menu-item--danger"
+          :class="{ 'is-focused': isBlockMenuNavActive('delete') }"
+          @mouseenter="setBlockMenuHoverKey('delete')"
+          @click.stop="deleteBlock"
+        >
           <i class="i-mdi-trash-can-outline"></i>
-          <span>{{ $t('blockMenu.delete') }}</span>
+          <span class="block-menu-label">{{ $t('blockMenu.delete') }}</span>
         </button>
       </div>
     </Teleport>
@@ -3447,9 +3957,10 @@ defineExpose({
 .tiptap-wrapper {
   height: 100%;
   overflow-y: auto;
-  background: var(--note-bg, transparent);
+  background: color-mix(in srgb, var(--note-bg, var(--color-background)) var(--window-bg-alpha, 100%), transparent);
   /* 笔记背景圆角：边框为 0 时仍保持圆角，与侧边栏卡片衔接自然 */
   border-radius: var(--note-radius, 8px);
+  box-shadow: var(--note-frame-ring, none);
 }
 
 /* AI 结果预览面板 */
@@ -4422,12 +4933,19 @@ defineExpose({
   z-index: 901;
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   height: 24px;
   opacity: 0;
   pointer-events: none;
   will-change: transform, opacity;
-  transition: opacity 120ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: opacity 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* 已显示状态下在相邻块之间切换：Notion 风格平滑跟随 */
+.block-handle.is-moving {
+  transition:
+    opacity 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 115ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
 
 .block-handle.is-visible {
@@ -4436,26 +4954,73 @@ defineExpose({
 }
 
 .block-handle-btn {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 17px;
-  height: 22px;
+  width: 20px;
+  height: 24px;
   padding: 0;
   border: none;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--color-text-secondary);
-  font-size: 15px;
+  opacity: 0.72;
+  font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    opacity 120ms ease,
+    transform 120ms cubic-bezier(0.2, 0.85, 0.3, 1);
 }
 
 .block-handle-btn:hover,
 .block-handle-btn.is-open {
-  background: var(--color-hover, rgba(127, 127, 127, 0.18));
+  background: var(--color-hover, rgba(127, 127, 127, 0.16));
   color: var(--color-text);
+  opacity: 1;
+}
+
+.block-handle-btn:active {
+  transform: scale(0.92);
+}
+
+.block-handle-btn i {
+  display: block;
+}
+
+/* 自定义轻量提示（WKWebView 不支持原生 title） */
+.block-handle-btn[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 7px);
+  left: 0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(24, 24, 27, 0.92);
+  color: #f4f4f5;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  transform: translateY(3px);
+  pointer-events: none;
+  transition: opacity 120ms ease 280ms, transform 120ms ease 280ms;
+}
+
+.block-handle-btn[data-tip]:hover::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.block-handle-btn.is-open[data-tip]::after,
+body.block-dragging .block-handle-btn[data-tip]::after {
+  opacity: 0;
+  transition: none;
 }
 
 .block-handle-grip {
@@ -4466,84 +5031,143 @@ defineExpose({
   cursor: grabbing;
 }
 
-/* 拖动时的落点指示线：贴在被插入的那个块宽度上，跟手不闪 */
+/* 拖动时的落点指示线：Notion 风格左端圆点 + 柔亮蓝线，跨块磁吸平滑跳档 */
 .block-drop-line {
   position: fixed;
   top: 0;
   left: 0;
   z-index: 902;
   width: 0;
-  height: 2px;
+  height: 2.5px;
   border-radius: 2px;
   background: #4c8dff;
-  box-shadow: 0 0 0 1px rgba(76, 141, 255, 0.16);
+  box-shadow: 0 0 0 1px rgba(76, 141, 255, 0.18), 0 0 8px rgba(76, 141, 255, 0.35);
   opacity: 0;
   pointer-events: none;
-  will-change: transform;
+  will-change: transform, opacity;
   transition: opacity 110ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* 拖动中的幽灵块：克隆跟着鼠标走，原位那块淡出 */
+.block-drop-line.is-smooth {
+  transition:
+    opacity 110ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 80ms cubic-bezier(0.2, 0.85, 0.3, 1);
+}
+
+.block-drop-line::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4c8dff;
+  box-shadow: 0 0 0 2px rgba(76, 141, 255, 0.24);
+  transform: translateY(-50%);
+}
+
+/* 拖动中的幽灵块：卡片化半透明悬浮层 + 超长块限高底部渐隐 */
 .block-drag-ghost {
   position: fixed;
   top: 0;
   left: 0;
   z-index: 903;
+  max-height: 220px;
+  overflow: hidden;
+  padding: 6px 10px;
+  margin: -6px -10px;
+  border-radius: 8px;
+  background: var(--color-popup-bg, rgba(255, 255, 255, 0.92));
+  border: 1px solid rgba(76, 141, 255, 0.28);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.18),
+    0 2px 8px rgba(0, 0, 0, 0.08);
+  backdrop-filter: blur(8px);
   opacity: 0;
   pointer-events: none;
   will-change: transform, opacity;
-  transition: opacity 90ms ease;
-  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.16));
+  transition: opacity 110ms ease;
 }
 
 .block-drag-ghost.is-visible {
-  opacity: 0.94;
+  opacity: 0.92;
 }
 
 .block-drag-ghost > .tiptap {
   height: auto;
+  color: var(--color-text);
+  mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent 100%);
 }
 
-/* 被拖走的原位块 */
+.block-drag-ghost > .tiptap > * {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
+/* 悬停把手或打开块菜单时，柔和标亮当前正在操作的块（Notion 同款反馈） */
+.tiptap > .ProseMirror > * {
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.tiptap .is-block-active-highlight {
+  background-color: rgba(76, 141, 255, 0.09);
+  border-radius: 6px;
+  box-shadow: 0 0 0 4px rgba(76, 141, 255, 0.09);
+}
+
+/* 被拖走的原位块：淡出占位 */
 .tiptap .is-block-drag-source {
-  opacity: 0.25;
+  opacity: 0.22;
 }
 
 /* 松手后闪一下：确认这一下到底搬没搬 */
 .tiptap .is-block-just-moved {
-  border-radius: 4px;
-  animation: block-just-moved 480ms cubic-bezier(0.16, 1, 0.3, 1);
+  border-radius: 6px;
+  animation: block-just-moved 520ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes block-just-moved {
-  0% { background-color: rgba(76, 141, 255, 0.16); }
-  100% { background-color: transparent; }
+  0% {
+    background-color: rgba(76, 141, 255, 0.16);
+    box-shadow: 0 0 0 4px rgba(76, 141, 255, 0.16);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 4px transparent;
+  }
 }
 
 .block-menu {
   position: fixed;
   z-index: 10002;
-  width: 210px;
+  width: 216px;
   max-height: 70vh;
   overflow-y: auto;
   padding: 6px;
   background: var(--color-popup-bg, #2a2a2a);
+  backdrop-filter: blur(14px);
   border: 1px solid var(--color-popup-border, rgba(255, 255, 255, 0.12));
-  border-radius: 8px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+  border-radius: 10px;
+  box-shadow:
+    0 12px 34px rgba(0, 0, 0, 0.28),
+    0 2px 8px rgba(0, 0, 0, 0.12);
   color: var(--color-popup-text, #e6e6e6);
   transform-origin: top left;
-  animation: block-menu-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: block-menu-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes block-menu-in {
-  from { opacity: 0; transform: scale(0.97) translateY(-4px); }
+  from { opacity: 0; transform: scale(0.96) translateY(-4px); }
   to { opacity: 1; transform: none; }
 }
 
 .block-menu-title {
   padding: 4px 8px 6px;
   font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
   color: var(--color-text-secondary);
   user-select: none;
 }
@@ -4555,29 +5179,55 @@ defineExpose({
   width: 100%;
   padding: 6px 8px;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   font-size: 13px;
   text-align: left;
   cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
 }
 
-.block-menu-item:hover {
-  background: var(--color-popup-hover, rgba(255, 255, 255, 0.08));
+.block-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.block-menu-check {
+  font-size: 14px;
+  color: #4c8dff;
+  flex-shrink: 0;
+}
+
+.block-menu-item:hover:not(:disabled),
+.block-menu-item.is-focused:not(:disabled) {
+  background: var(--color-popup-hover, rgba(255, 255, 255, 0.09));
 }
 
 .block-menu-item.is-active {
   color: #4c8dff;
+  font-weight: 500;
 }
 
-.block-menu-item--danger:hover {
+.block-menu-item.is-disabled,
+.block-menu-item:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.block-menu-item--danger:hover:not(:disabled),
+.block-menu-item--danger.is-focused:not(:disabled) {
   color: #ff6b6b;
+  background: rgba(255, 107, 107, 0.12);
 }
 
 .block-menu-item i {
   font-size: 15px;
   opacity: 0.85;
+  flex-shrink: 0;
 }
 
 .block-menu-sep {
@@ -4586,7 +5236,6 @@ defineExpose({
   background: var(--color-popup-border, rgba(255, 255, 255, 0.12));
 }
 
-/* 拖动排序时禁止选中文字 */
 /* 拖动排序时：抓住的手势 + 禁止选中文字 */
 body.block-dragging,
 body.block-dragging * {

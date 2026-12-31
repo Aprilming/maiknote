@@ -508,7 +508,13 @@ pub(crate) fn show_window_current_space_impl(app: &AppHandle) {
 
         let alpha_state = app.state::<WindowAlphaState>();
         let saved_alpha = *alpha_state.alpha.lock().unwrap();
-        let restore_alpha = saved_alpha.max(0.1).min(1.0) as f64;
+        // 窗口级 alpha 只在 0.86 ~ 1.0 之间微调，保留明显通透感的同时确保文字清晰、磨玻璃不失效
+        let clamped = saved_alpha.max(0.6).min(1.0);
+        let restore_alpha = if clamped >= 1.0 {
+            1.0
+        } else {
+            0.86 + ((clamped - 0.6) / 0.4) * 0.14
+        };
 
         unsafe {
             let level = CGShieldingWindowLevel();
@@ -1356,8 +1362,14 @@ async fn set_window_alpha(
     }
 
     if let Some(window) = app.get_webview_window("main") {
-        // Clamp alpha to valid range
-        let clamped_alpha = alpha.max(0.1).min(1.0);
+        // 窗口级 alpha 收敛到 0.86 ~ 1.0，配合前端背景 12% ~ 100% 大幅变化：
+        // 既有明显的通透层次变化，又保证原生磨玻璃模糊生效、文字始终清晰可读。
+        let clamped = alpha.max(0.6).min(1.0);
+        let effective_alpha = if clamped >= 1.0 {
+            1.0
+        } else {
+            0.86 + ((clamped - 0.6) / 0.4) * 0.14
+        };
 
         #[cfg(target_os = "macos")]
         {
@@ -1368,13 +1380,13 @@ async fn set_window_alpha(
             let ns_window_raw = window.ns_window().map_err(|e| e.to_string())?;
             let ns_window: *mut objc2::runtime::AnyObject = ns_window_raw as *mut c_void as *mut objc2::runtime::AnyObject;
             unsafe {
-                let alpha_value: CGFloat = clamped_alpha as CGFloat;
+                let alpha_value: CGFloat = effective_alpha as CGFloat;
                 let _: () = msg_send![ns_window, setAlphaValue: alpha_value];
             }
         }
 
         #[cfg(not(target_os = "macos"))]
-        let _ = (app, clamped_alpha);
+        let _ = (app, window, effective_alpha);
     }
     Ok(())
 }
@@ -2417,6 +2429,7 @@ fn set_edge_prefs(
         "bottom" => 3u8,
         _ => 0u8,
     };
+    let prev_trigger = edge_trigger_thickness();
     EDGE_SIDE.store(side_id, Ordering::SeqCst);
     if let Ok(mut v) = EDGE_PANEL_THICKNESS.lock() {
         *v = panel_width.clamp(120.0, 1200.0);
@@ -2453,10 +2466,10 @@ fn set_edge_prefs(
                 return;
             }
             // 只看窗口此刻到底有多厚，不看 hover 状态：
-            // hover 只是个瞬时信号，拿它决定厚度会在拖设置滑块时把窗口撑成面板宽度并留在那儿
+            // hover 只是个瞬时信号，拿它决定厚度会在拖设置滑块时把窗口撑成面板宽度并留在那儿；
+            // 用更新前的触发厚度比较，避免调小「白条宽度」时把折叠态误判为展开态
             let current = *EDGE_CURRENT_WIDTH.lock().unwrap_or_else(|e| e.into_inner());
-            let open = EDGE_PINNED.load(Ordering::Relaxed)
-                || current > edge_trigger_thickness() + 0.5;
+            let open = EDGE_PINNED.load(Ordering::Relaxed) || current > prev_trigger + 0.5;
             let thickness = if open {
                 edge_panel_thickness()
             } else {

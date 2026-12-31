@@ -23,8 +23,10 @@ import { useWebdavStore } from '@/stores/webdavStore'
 
 const props = withDefaults(defineProps<{
   width?: number
+  visible?: boolean
 }>(), {
   width: 216,
+  visible: true,
 })
 
 const emit = defineEmits<{
@@ -63,6 +65,7 @@ const treeColors = computed(() => (isDark() ? TREE_DARK_COLORS : TREE_LIGHT_COLO
 const fileTreeStyle = computed(() => {
   const style: Record<string, string | number> = {
     width: `${props.width}px`,
+    '--sidebar-w': `${props.width + 10}px`,
     '--tree-fs-scale': treeFontScale.value,
   }
   if (settingStore.settings.sidebarFollowNoteColor) {
@@ -75,6 +78,15 @@ const fileTreeStyle = computed(() => {
       style['--side-panel-bg'] = customBg
     }
   }
+  if (settingStore.settings.sidebarLiquidGlass) {
+    const k = Math.min(1, Math.max(0, (settingStore.settings.sidebarLiquidGlassIntensity ?? 60) / 100))
+    style['--glass-blur'] = `${Math.round(10 + k * 30)}px`
+    style['--glass-sat'] = `${Math.round(130 + k * 120)}%`
+    style['--glass-tint-light'] = `${Math.round(88 - k * 42)}%`
+    style['--glass-tint-dark'] = `${Math.round(78 - k * 44)}%`
+    style['--glass-sheen'] = (0.18 + k * 0.82).toFixed(2)
+    style['--glass-rim'] = (0.16 + k * 0.84).toFixed(2)
+  }
   return style
 })
 
@@ -82,6 +94,8 @@ const fileTreeStyle = computed(() => {
 
 const sidebarColorPopOpen = ref(false)
 const sidebarFollowNoteColor = computed(() => settingStore.settings.sidebarFollowNoteColor)
+const sidebarLiquidGlass = computed(() => settingStore.settings.sidebarLiquidGlass)
+const sidebarLiquidGlassIntensity = computed(() => settingStore.settings.sidebarLiquidGlassIntensity)
 const sidebarColorKey = computed<'sidebarColorDark' | 'sidebarColorLight'>(() =>
   isDark() ? 'sidebarColorDark' : 'sidebarColorLight'
 )
@@ -115,6 +129,21 @@ function setSidebarColor(color: string) {
 
 function toggleSidebarFollowNoteColor() {
   settingStore.updateSettings('sidebarFollowNoteColor', !settingStore.settings.sidebarFollowNoteColor)
+}
+
+function toggleSidebarLiquidGlass() {
+  settingStore.updateSettings('sidebarLiquidGlass', !settingStore.settings.sidebarLiquidGlass)
+}
+
+function setSidebarLiquidGlassIntensity(value: number) {
+  settingStore.updateSettings('sidebarLiquidGlassIntensity', value)
+}
+
+const appThemeMode = computed(() => settingStore.settings.theme)
+
+function setAppTheme(mode: 'light' | 'dark' | 'auto') {
+  if (settingStore.settings.theme === mode) return
+  settingStore.updateSettings('theme', mode)
 }
 
 function ctxSidebarColor() {
@@ -374,9 +403,39 @@ type TreeRow =
   | { key: string; type: 'note'; note: Note; depth: number }
   | { key: string; type: 'input'; depth: number }
 
+// 按目录一次性分组（O(N)），避免 buildRows 和每个目录行的计数徽章重复全量 filter
+const notesByDirMap = computed(() => {
+  const map = new Map<string | null, Note[]>()
+  for (const note of noteStore.activeNotes) {
+    const key = note.directoryId ?? null
+    let bucket = map.get(key)
+    if (!bucket) {
+      bucket = []
+      map.set(key, bucket)
+    }
+    bucket.push(note)
+  }
+  return map
+})
+
+const dirsByParentMap = computed(() => {
+  const map = new Map<string | null, Directory[]>()
+  for (const dir of directoryStore.directories) {
+    const key = dir.parentId ?? null
+    let bucket = map.get(key)
+    if (!bucket) {
+      bucket = []
+      map.set(key, bucket)
+    }
+    bucket.push(dir)
+  }
+  return map
+})
+
 function buildRows(parentId: string | null, depth: number): TreeRow[] {
   const dirRows: TreeRow[] = []
-  for (const dir of directoryStore.directories.filter(d => d.parentId === parentId)) {
+  const childDirs = dirsByParentMap.value.get(parentId) ?? []
+  for (const dir of childDirs) {
     dirRows.push({ key: `dir:${dir.id}`, type: 'dir', dir, depth })
     if (creatingIn.value === dir.id) {
       dirRows.push({ key: `input:${dir.id}`, type: 'input', depth: depth + 1 })
@@ -386,9 +445,10 @@ function buildRows(parentId: string | null, depth: number): TreeRow[] {
     }
   }
   // 收藏笔记排在同级最前面（其余保持原顺序）
-  const dirNotes = noteStore.getNotesByDirectory(parentId)
-    .slice()
-    .sort((a, b) => Number(b.isPinned) - Number(a.isPinned))
+  const rawNotes = notesByDirMap.value.get(parentId) ?? []
+  const dirNotes = rawNotes.length > 1
+    ? rawNotes.slice().sort((a, b) => Number(b.isPinned) - Number(a.isPinned))
+    : rawNotes
   const noteRows: TreeRow[] = dirNotes.map(note => ({ key: `note:${note.id}`, type: 'note', note, depth }))
   // 同级排序：文件夹在上 / 文件在上
   return settingStore.settings.treeOrder === 'files'
@@ -406,7 +466,7 @@ const rows = computed<TreeRow[]>(() => {
   return list
 })
 
-const rootNoteCount = computed(() => noteStore.getNotesByDirectory(null).length)
+const rootNoteCount = computed(() => notesByDirMap.value.get(null)?.length ?? 0)
 const hasContent = computed(() =>
   directoryStore.directories.length > 0 || noteStore.activeNotes.length > 0
 )
@@ -416,7 +476,7 @@ function indent(depth: number): string {
 }
 
 function dirNoteCount(dirId: string): number {
-  return noteStore.getNotesByDirectory(dirId).length
+  return notesByDirMap.value.get(dirId)?.length ?? 0
 }
 
 function isCurrentDir(dirId: string | null): boolean {
@@ -793,6 +853,16 @@ function rowColorStyle(color: string | undefined) {
   return color ? { color } : undefined
 }
 
+/** 计数气泡着色：同步目录自身颜色，没设颜色就沿用 CSS 默认色 */
+function rowCountStyle(color: string | undefined) {
+  return color
+    ? {
+        color,
+        backgroundColor: `color-mix(in srgb, ${color} 18%, transparent)`,
+      }
+    : undefined
+}
+
 function onDocumentPointerDown(e: PointerEvent) {
   const el = e.target as HTMLElement | null
   if (colorPop.value && !el?.closest('.tree-color-pop')) {
@@ -1034,6 +1104,181 @@ async function reorderNoteNextTo(noteId: string, targetId: string, position: 'be
   noteStore.reorderNotesInDirectory([...pinnedIds, ...plainIds])
 }
 
+// ---------- 侧栏展开瀑布流入场 & 子目录逐行错峰展开 ----------
+
+const sidebarCascade = ref(false)
+let sidebarCascadeTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(() => props.visible, (visible, prev) => {
+  if (visible && prev === false) {
+    if (sidebarCascadeTimer !== null) clearTimeout(sidebarCascadeTimer)
+    sidebarCascade.value = true
+    sidebarCascadeTimer = setTimeout(() => {
+      sidebarCascadeTimer = null
+      sidebarCascade.value = false
+    }, 880)
+  } else if (!visible) {
+    if (sidebarCascadeTimer !== null) {
+      clearTimeout(sidebarCascadeTimer)
+      sidebarCascadeTimer = null
+    }
+    sidebarCascade.value = false
+  }
+})
+
+let enterBatchCount = 0
+let enterBatchResetScheduled = false
+
+function onRowBeforeEnter(el: Element) {
+  const htmlEl = el as HTMLElement
+  const idx = Math.min(enterBatchCount++, 10)
+  htmlEl.style.setProperty('--enter-delay', `${idx * 28}ms`)
+  if (!enterBatchResetScheduled) {
+    enterBatchResetScheduled = true
+    requestAnimationFrame(() => {
+      enterBatchCount = 0
+      enterBatchResetScheduled = false
+    })
+  }
+}
+
+function onRowAfterEnter(el: Element) {
+  ;(el as HTMLElement).style.removeProperty('--enter-delay')
+}
+
+// ---------- 鼠标滑动高亮指示器（色彩自适应磁吸流光滑块） ----------
+// 指针移动时直接更新 DOM style，不把每次坐标变化写进响应式状态，
+// 避免整棵 FileTree（含大量行）跟着高频重渲染；同时用 rAF 合并同一帧内的多次事件。
+const hoverIndicatorEl = ref<HTMLElement | null>(null)
+const hoverVisible = ref(false)
+const hoverInstant = ref(false)
+const hoverPillState = {
+  visible: false,
+  y: 0,
+  height: 0,
+  x: 0,
+  accent: 'var(--color-primary)',
+  stretch: 1,
+}
+let hoverInstantRaf: number | null = null
+let hoverStretchTimer: ReturnType<typeof setTimeout> | null = null
+let hoverMoveRaf: number | null = null
+let pendingHoverMove: { target: EventTarget | null; clientX: number; clientY: number } | null = null
+
+function applyHoverPillStyle() {
+  const el = hoverIndicatorEl.value
+  if (!el) return
+  el.style.transform = `translate3d(0, ${hoverPillState.y}px, 0) scaleY(${hoverPillState.stretch})`
+  el.style.height = `${hoverPillState.height}px`
+  el.style.setProperty('--hover-x', `${hoverPillState.x}px`)
+  el.style.setProperty('--hover-accent', hoverPillState.accent)
+}
+
+function cancelHoverTimers() {
+  if (hoverInstantRaf !== null) {
+    cancelAnimationFrame(hoverInstantRaf)
+    hoverInstantRaf = null
+  }
+  if (hoverMoveRaf !== null) {
+    cancelAnimationFrame(hoverMoveRaf)
+    hoverMoveRaf = null
+  }
+  pendingHoverMove = null
+  if (hoverStretchTimer !== null) {
+    clearTimeout(hoverStretchTimer)
+    hoverStretchTimer = null
+  }
+}
+
+function hideHoverPill() {
+  cancelHoverTimers()
+  if (!hoverPillState.visible) return
+  hoverPillState.visible = false
+  hoverPillState.stretch = 1
+  hoverVisible.value = false
+  hoverInstant.value = false
+  applyHoverPillStyle()
+}
+
+function updateHoverPill(move: { target: EventTarget | null; clientX: number; clientY: number }) {
+  if (dragging || resizing.value) {
+    hideHoverPill()
+    return
+  }
+  const target = move.target instanceof Element ? move.target : null
+  const rowEl = target?.closest('.tree-row:not(.input-row)') as HTMLElement | null
+  if (!rowEl) {
+    hideHoverPill()
+    return
+  }
+  const y = rowEl.offsetTop
+  const height = rowEl.offsetHeight
+  const rect = rowEl.getBoundingClientRect()
+  const x = Math.max(0, Math.min(rect.width, move.clientX - rect.left))
+  const accent = rowEl.dataset.hoverColor || 'var(--color-primary)'
+
+  if (!hoverPillState.visible) {
+    cancelHoverTimers()
+    Object.assign(hoverPillState, { visible: true, y, height, x, accent, stretch: 1 })
+    applyHoverPillStyle()
+    hoverVisible.value = true
+    hoverInstant.value = true
+    hoverInstantRaf = requestAnimationFrame(() => {
+      hoverInstantRaf = requestAnimationFrame(() => {
+        hoverInstantRaf = null
+        hoverInstant.value = false
+      })
+    })
+  } else {
+    const delta = Math.abs(y - hoverPillState.y)
+    let stretch = hoverPillState.stretch
+    if (delta > 0) {
+      stretch = Math.min(1.24, 1 + delta / 220)
+      if (hoverStretchTimer !== null) clearTimeout(hoverStretchTimer)
+      hoverStretchTimer = setTimeout(() => {
+        hoverStretchTimer = null
+        if (hoverPillState.stretch !== 1) {
+          hoverPillState.stretch = 1
+          applyHoverPillStyle()
+        }
+      }, 110)
+    }
+    if (
+      hoverPillState.y !== y ||
+      hoverPillState.height !== height ||
+      hoverPillState.accent !== accent ||
+      hoverPillState.stretch !== stretch ||
+      Math.abs(hoverPillState.x - x) > 2
+    ) {
+      Object.assign(hoverPillState, { y, height, x, accent, stretch })
+      applyHoverPillStyle()
+    }
+  }
+}
+
+function onTreePointerMove(e: PointerEvent) {
+  if (dragging || resizing.value) {
+    hideHoverPill()
+    return
+  }
+  pendingHoverMove = { target: e.target, clientX: e.clientX, clientY: e.clientY }
+  if (hoverMoveRaf !== null) return
+  hoverMoveRaf = requestAnimationFrame(() => {
+    hoverMoveRaf = null
+    const move = pendingHoverMove
+    pendingHoverMove = null
+    if (move) updateHoverPill(move)
+  })
+}
+
+function onTreePointerLeave() {
+  hideHoverPill()
+}
+
+watch([rows, pinnedExpanded, rootExpanded, dragNoteId, dragDirId], () => {
+  hideHoverPill()
+})
+
 // ---------- 拖拽调宽 ----------
 
 const resizing = ref(false)
@@ -1084,6 +1329,11 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopResize()
+  cancelHoverTimers()
+  if (sidebarCascadeTimer !== null) {
+    clearTimeout(sidebarCascadeTimer)
+    sidebarCascadeTimer = null
+  }
   document.removeEventListener('pointerdown', onGlobalPointerDown, true)
   document.removeEventListener('keydown', onGlobalKeydown)
 })
@@ -1093,10 +1343,19 @@ onBeforeUnmount(() => {
   <aside
     class="file-tree"
     data-filetree
-    :class="{ resizing, 'under-titlebar': titleBarAlwaysVisible }"
+    :class="{
+      resizing,
+      'under-titlebar': titleBarAlwaysVisible,
+      'is-cascading': sidebarCascade,
+      'is-liquid-glass': sidebarLiquidGlass,
+      'is-dark': isDark(),
+    }"
     :style="fileTreeStyle"
     @contextmenu.prevent
   >
+    <!-- iOS Liquid Glass 独立光学背景层：避免给 .file-tree 自身加 backdrop-filter / overflow:hidden 导致内部 fixed 弹层被裁切 -->
+    <div v-if="sidebarLiquidGlass" class="sidebar-liquid-glass-bg" aria-hidden="true"></div>
+    <div v-if="sidebarCascade" class="sidebar-sheen" aria-hidden="true"></div>
     <header class="tree-head">
       <NoteLogo
         :logo-style="settingStore.settings.noteLogoStyle"
@@ -1106,11 +1365,24 @@ onBeforeUnmount(() => {
       <WorkspaceSwitcher class="tree-head-ws" />
     </header>
 
-    <div class="tree-body" @contextmenu="openBlankContextMenu">
+    <div
+      class="tree-body"
+      @contextmenu="openBlankContextMenu"
+      @pointermove="onTreePointerMove"
+      @pointerleave="onTreePointerLeave"
+      @scroll.passive="hideHoverPill"
+    >
+      <!-- 鼠标滑动时的色彩自适应流光滑块 -->
+      <div
+        ref="hoverIndicatorEl"
+        class="tree-hover-indicator"
+        :class="{ visible: hoverVisible, instant: hoverInstant }"
+      ></div>
       <!-- 收藏区：所有目录下的收藏笔记都固定显示在这里，不受目录展开/当前目录影响 -->
       <template v-if="settingStore.settings.fileTreePinnedSection !== false && noteStore.allPinnedNotes.length">
         <div
           class="tree-row pinned-head"
+          data-hover-color="var(--color-primary)"
           @click="togglePinned"
         >
           <span class="row-toggle">
@@ -1120,13 +1392,21 @@ onBeforeUnmount(() => {
           <span class="row-label">{{ $t('fileTree.pinnedSection') }}</span>
           <span class="row-count">{{ noteStore.allPinnedNotes.length }}</span>
         </div>
-        <template v-if="pinnedExpanded">
+        <TransitionGroup
+        name="tree-row"
+        tag="div"
+        class="tree-rows"
+        @before-enter="onRowBeforeEnter"
+        @after-enter="onRowAfterEnter"
+        @enter-cancelled="onRowAfterEnter"
+      >
           <div
-            v-for="note in noteStore.allPinnedNotes"
+            v-for="note in (pinnedExpanded ? noteStore.allPinnedNotes : [])"
             :key="`pinned:${note.id}`"
             class="tree-row note-row pinned-note-row"
             :class="{ active: note.id === noteStore.currentNoteId, dragging: dragNoteId === note.id }"
             :data-pinned-note-id="note.id"
+            :data-hover-color="note.color || 'var(--tree-note)'"
             :title="`${noteLabel(note)}\n${noteDirLabel(note)}`"
             @click="openNote(note)"
             @contextmenu="openContextMenu($event, { type: 'note', note })"
@@ -1148,7 +1428,7 @@ onBeforeUnmount(() => {
             ></i>
             <i v-if="note.isLocked" class="i-mdi-lock note-lock"></i>
           </div>
-        </template>
+        </TransitionGroup>
         <div class="pinned-divider"></div>
       </template>
 
@@ -1157,6 +1437,7 @@ onBeforeUnmount(() => {
         class="tree-row root-row"
         :class="{ 'drop-into': dragOverRoot }"
         data-root-drop="true"
+        :data-hover-color="directoryStore.rootDirColor || 'var(--tree-root)'"
         @click="toggleRoot"
         @contextmenu="openContextMenu($event, { type: 'root' })"
       >
@@ -1165,113 +1446,126 @@ onBeforeUnmount(() => {
         </span>
         <i class="i-mdi-notebook-outline row-icon" :style="rowColorStyle(directoryStore.rootDirColor)"></i>
         <span class="row-label" :style="rowColorStyle(directoryStore.rootDirColor)">{{ $t('dirTree.rootDir') }}</span>
-        <span class="row-count">{{ rootNoteCount || '' }}</span>
+        <span class="row-count" :style="rowCountStyle(directoryStore.rootDirColor)">{{ rootNoteCount || '' }}</span>
         <span class="row-actions" @click.stop>
           <i class="i-mdi-plus" :title="$t('fileTree.newNote')" @click.stop="createNoteIn(null)"></i>
         </span>
       </div>
 
-      <template v-for="row in rows" :key="row.key">
-        <!-- 新建目录输入框 -->
-        <div v-if="row.type === 'input'" class="tree-row input-row" :style="{ paddingLeft: indent(row.depth) }">
-          <i class="i-mdi-folder-outline row-icon muted"></i>
-          <input
-            :ref="setNewDirInput"
-            v-model="newDirName"
-            class="row-input"
-            :placeholder="$t('dirTree.newDirPlaceholder')"
-            @keydown.enter="confirmCreate"
-            @keydown.esc="cancelCreate"
-            @blur="confirmCreate"
-          />
-        </div>
+      <TransitionGroup
+        name="tree-row"
+        tag="div"
+        class="tree-rows"
+        @before-enter="onRowBeforeEnter"
+        @after-enter="onRowAfterEnter"
+        @enter-cancelled="onRowAfterEnter"
+      >
+        <template v-for="row in rows" :key="row.key">
+          <!-- 新建目录输入框 -->
+          <div v-if="row.type === 'input'" :key="row.key" class="tree-row input-row" :style="{ paddingLeft: indent(row.depth) }">
+            <i class="i-mdi-folder-outline row-icon muted"></i>
+            <input
+              :ref="setNewDirInput"
+              v-model="newDirName"
+              class="row-input"
+              :placeholder="$t('dirTree.newDirPlaceholder')"
+              @keydown.enter="confirmCreate"
+              @keydown.esc="cancelCreate"
+              @blur="confirmCreate"
+            />
+          </div>
 
-        <!-- 目录 -->
-        <div
-          v-else-if="row.type === 'dir'"
-          class="tree-row dir-row"
-          :class="{
-            'is-current': isCurrentDir(row.dir.id),
-            dragging: dragDirId === row.dir.id,
-            'drop-before': dragOverDirId === row.dir.id && dragOverPos === 'before',
-            'drop-after': dragOverDirId === row.dir.id && dragOverPos === 'after',
-            'drop-into': dragOverDirId === row.dir.id && dragOverPos === 'into',
-          }"
-          :style="{ paddingLeft: indent(row.depth) }"
-          :data-dir-id="row.dir.id"
-          @click="toggleDir(row.dir.id)"
-          @contextmenu="openContextMenu($event, { type: 'dir', dir: row.dir })"
-          @pointerdown="beginDrag($event, 'dir', row.dir.id, row.dir.name)"
-        >
-          <span class="row-toggle">
-            <i class="i-mdi-chevron-right" :class="{ expanded: isExpanded(row.dir.id) }"></i>
-          </span>
-          <i
-            class="row-icon"
-            :style="rowColorStyle(row.dir.color)"
-            :class="isExpanded(row.dir.id) ? 'i-mdi-folder-open-outline' : 'i-mdi-folder-outline'"
-          ></i>
-          <input
-            v-if="renamingId === row.dir.id"
-            :ref="setRenameInput"
-            v-model="renameValue"
-            class="row-input"
-            @click.stop
-            @keydown.enter="confirmRename"
-            @keydown.esc="cancelRename"
-            @blur="confirmRename"
-          />
-          <template v-else>
-            <span
-              class="row-label"
+          <!-- 目录 -->
+          <div
+            v-else-if="row.type === 'dir'"
+            :key="row.key"
+            class="tree-row dir-row"
+            :class="{
+              'is-current': isCurrentDir(row.dir.id),
+              dragging: dragDirId === row.dir.id,
+              'drop-before': dragOverDirId === row.dir.id && dragOverPos === 'before',
+              'drop-after': dragOverDirId === row.dir.id && dragOverPos === 'after',
+              'drop-into': dragOverDirId === row.dir.id && dragOverPos === 'into',
+            }"
+            :style="{ paddingLeft: indent(row.depth) }"
+            :data-dir-id="row.dir.id"
+            :data-hover-color="row.dir.color || 'var(--tree-folder)'"
+            @click="toggleDir(row.dir.id)"
+            @contextmenu="openContextMenu($event, { type: 'dir', dir: row.dir })"
+            @pointerdown="beginDrag($event, 'dir', row.dir.id, row.dir.name)"
+          >
+            <span class="row-toggle">
+              <i class="i-mdi-chevron-right" :class="{ expanded: isExpanded(row.dir.id) }"></i>
+            </span>
+            <i
+              class="row-icon"
               :style="rowColorStyle(row.dir.color)"
-              :title="row.dir.name"
-              @dblclick.stop="startRename(row.dir)"
-            >
-              {{ row.dir.name }}
-            </span>
-            <span class="row-count">{{ dirNoteCount(row.dir.id) || '' }}</span>
-            <span class="row-actions" @click.stop>
-              <i class="i-mdi-plus" :title="$t('fileTree.newNoteHere')" @click.stop="createNoteIn(row.dir.id)"></i>
-              <i class="i-mdi-folder-plus-outline" :title="$t('dirTree.newSubdir')" @click.stop="startCreate(row.dir.id)"></i>
-            </span>
-          </template>
-        </div>
+              :class="isExpanded(row.dir.id) ? 'i-mdi-folder-open-outline' : 'i-mdi-folder-outline'"
+            ></i>
+            <input
+              v-if="renamingId === row.dir.id"
+              :ref="setRenameInput"
+              v-model="renameValue"
+              class="row-input"
+              @click.stop
+              @keydown.enter="confirmRename"
+              @keydown.esc="cancelRename"
+              @blur="confirmRename"
+            />
+            <template v-else>
+              <span
+                class="row-label"
+                :style="rowColorStyle(row.dir.color)"
+                :title="row.dir.name"
+                @dblclick.stop="startRename(row.dir)"
+              >
+                {{ row.dir.name }}
+              </span>
+              <span class="row-count" :style="rowCountStyle(row.dir.color)">{{ dirNoteCount(row.dir.id) || '' }}</span>
+              <span class="row-actions" @click.stop>
+                <i class="i-mdi-plus" :title="$t('fileTree.newNoteHere')" @click.stop="createNoteIn(row.dir.id)"></i>
+                <i class="i-mdi-folder-plus-outline" :title="$t('dirTree.newSubdir')" @click.stop="startCreate(row.dir.id)"></i>
+              </span>
+            </template>
+          </div>
 
-        <!-- 笔记 -->
-        <div
-          v-else
-          class="tree-row note-row"
-          :class="{
-            active: row.note.id === noteStore.currentNoteId,
-            dragging: dragNoteId === row.note.id,
-            'drop-before': dragOverNoteId === row.note.id && dragOverPos === 'before',
-            'drop-after': dragOverNoteId === row.note.id && dragOverPos === 'after',
-          }"
-          :style="{ paddingLeft: indent(row.depth) }"
-          :data-note-id="row.note.id"
-          @click="openNote(row.note)"
-          @contextmenu="openContextMenu($event, { type: 'note', note: row.note })"
-          @pointerdown="beginDrag($event, 'note', row.note.id, noteLabel(row.note))"
-        >
-          <span class="row-toggle placeholder"></span>
-          <i class="i-mdi-file-document-outline row-icon" :style="rowColorStyle(row.note.color)"></i>
-          <span class="row-label" :title="noteLabel(row.note)" :style="rowColorStyle(row.note.color)">{{ noteLabel(row.note) }}</span>
-          <i
-            v-if="desktopNotes.isOnDesktop(row.note.id)"
-            class="i-mdi-pin note-desktop-icon active"
-            :title="$t('titlebar.desktopNoteOn')"
-            @click.stop="desktopNotes.toggle(row.note.id)"
-          ></i>
-          <i
-            v-if="row.note.isPinned"
-            class="i-mdi-star note-pin"
-            :title="$t('fileTree.unpin')"
-            @click.stop="noteStore.togglePin(row.note.id)"
-          ></i>
-          <i v-if="row.note.isLocked" class="i-mdi-lock note-lock"></i>
-        </div>
-      </template>
+          <!-- 笔记 -->
+          <div
+            v-else
+            :key="row.key"
+            class="tree-row note-row"
+            :class="{
+              active: row.note.id === noteStore.currentNoteId,
+              dragging: dragNoteId === row.note.id,
+              'drop-before': dragOverNoteId === row.note.id && dragOverPos === 'before',
+              'drop-after': dragOverNoteId === row.note.id && dragOverPos === 'after',
+            }"
+            :style="{ paddingLeft: indent(row.depth) }"
+            :data-note-id="row.note.id"
+            :data-hover-color="row.note.color || 'var(--tree-note)'"
+            @click="openNote(row.note)"
+            @contextmenu="openContextMenu($event, { type: 'note', note: row.note })"
+            @pointerdown="beginDrag($event, 'note', row.note.id, noteLabel(row.note))"
+          >
+            <span class="row-toggle placeholder"></span>
+            <i class="i-mdi-file-document-outline row-icon" :style="rowColorStyle(row.note.color)"></i>
+            <span class="row-label" :title="noteLabel(row.note)" :style="rowColorStyle(row.note.color)">{{ noteLabel(row.note) }}</span>
+            <i
+              v-if="desktopNotes.isOnDesktop(row.note.id)"
+              class="i-mdi-pin note-desktop-icon active"
+              :title="$t('titlebar.desktopNoteOn')"
+              @click.stop="desktopNotes.toggle(row.note.id)"
+            ></i>
+            <i
+              v-if="row.note.isPinned"
+              class="i-mdi-star note-pin"
+              :title="$t('fileTree.unpin')"
+              @click.stop="noteStore.togglePin(row.note.id)"
+            ></i>
+            <i v-if="row.note.isLocked" class="i-mdi-lock note-lock"></i>
+          </div>
+        </template>
+      </TransitionGroup>
 
       <div v-if="rootExpanded && !hasContent" class="tree-empty">{{ $t('notelist.empty') }}</div>
 
@@ -1279,6 +1573,7 @@ onBeforeUnmount(() => {
       <div
         v-if="noteStore.orphanFiles.length || orphansExpanded"
         class="tree-row trash-row"
+        data-hover-color="var(--tree-orphan)"
         @click="toggleOrphans"
         @contextmenu="openContextMenu($event, { type: 'orphans' })"
       >
@@ -1381,7 +1676,9 @@ onBeforeUnmount(() => {
             {{
               sidebarFollowNoteColor
                 ? $t('fileTree.sidebarFollowNoteShort')
-                : (currentSidebarColor ? currentSidebarColor.toUpperCase() : $t('colorPicker.default'))
+                : (currentSidebarColor
+                  ? currentSidebarColor.toUpperCase()
+                  : (sidebarLiquidGlass ? $t('fileTree.sidebarLiquidGlassShort') : $t('colorPicker.default')))
             }}
           </span>
           <button
@@ -1391,6 +1688,41 @@ onBeforeUnmount(() => {
             @click.stop="closeSidebarColorPop"
           >
             <i class="i-mdi-close"></i>
+          </button>
+        </div>
+        <div class="sidebar-theme-row" role="radiogroup" :aria-label="$t('settings.themeMode')">
+          <button
+            class="sidebar-theme-btn"
+            :class="{ active: appThemeMode === 'light' }"
+            type="button"
+            role="radio"
+            :aria-checked="appThemeMode === 'light'"
+            @click="setAppTheme('light')"
+          >
+            <i class="i-mdi-white-balance-sunny"></i>
+            <span>{{ $t('settings.themeLight') }}</span>
+          </button>
+          <button
+            class="sidebar-theme-btn"
+            :class="{ active: appThemeMode === 'dark' }"
+            type="button"
+            role="radio"
+            :aria-checked="appThemeMode === 'dark'"
+            @click="setAppTheme('dark')"
+          >
+            <i class="i-mdi-weather-night"></i>
+            <span>{{ $t('settings.themeDark') }}</span>
+          </button>
+          <button
+            class="sidebar-theme-btn"
+            :class="{ active: appThemeMode === 'auto' }"
+            type="button"
+            role="radio"
+            :aria-checked="appThemeMode === 'auto'"
+            @click="setAppTheme('auto')"
+          >
+            <i class="i-mdi-theme-light-dark"></i>
+            <span>{{ $t('settings.themeAuto') }}</span>
           </button>
         </div>
         <button
@@ -1407,6 +1739,33 @@ onBeforeUnmount(() => {
             <span class="sidebar-follow-knob"></span>
           </span>
         </button>
+        <button
+          class="sidebar-follow-row sidebar-glass-row"
+          :class="{ active: sidebarLiquidGlass }"
+          type="button"
+          role="switch"
+          :aria-checked="sidebarLiquidGlass"
+          @click="toggleSidebarLiquidGlass"
+        >
+          <i class="i-mdi-water-opacity"></i>
+          <span class="sidebar-follow-label">{{ $t('fileTree.sidebarLiquidGlass') }}</span>
+          <span class="sidebar-follow-switch" :class="{ on: sidebarLiquidGlass }">
+            <span class="sidebar-follow-knob"></span>
+          </span>
+        </button>
+        <div v-if="sidebarLiquidGlass" class="sidebar-glass-slider-row">
+          <span class="sidebar-glass-slider-label">{{ $t('fileTree.sidebarLiquidGlassIntensity') }}</span>
+          <input
+            class="sidebar-glass-slider"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            :value="sidebarLiquidGlassIntensity"
+            @input="setSidebarLiquidGlassIntensity(Number(($event.target as HTMLInputElement).value))"
+          />
+          <span class="sidebar-glass-slider-val">{{ sidebarLiquidGlassIntensity }}%</span>
+        </div>
         <div class="sidebar-color-grid">
           <button
             class="sidebar-color-chip sidebar-color-chip-none"
@@ -1446,7 +1805,7 @@ onBeforeUnmount(() => {
     </Transition>
 
     <!-- 写作足迹：一年热力图，看哪天动过笔记 -->
-    <ContributionGraph />
+    <ContributionGraph :animating="sidebarCascade" />
 
     <footer class="tree-foot">
       <button
@@ -1472,9 +1831,12 @@ onBeforeUnmount(() => {
         >
           <i class="i-mdi-palette-outline"></i>
           <span
-            v-if="sidebarFollowNoteColor || currentSidebarColor"
+            v-if="sidebarFollowNoteColor || currentSidebarColor || sidebarLiquidGlass"
             class="sidebar-color-dot"
-            :style="{ background: sidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"
+            :class="{ 'is-glass': sidebarLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor }"
+            :style="sidebarLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor
+              ? undefined
+              : { background: sidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"
           ></span>
         </button>
         <button
@@ -1738,8 +2100,8 @@ onBeforeUnmount(() => {
   margin: 8px 0 10px 10px;
   border-radius: 12px;
   /* 面板自己一套底色（--side-panel-bg，亮/暗各一版），和笔记纸面同色系但不同色，
-     靠这层中性面板浮在笔记底色上；窗口留白仍跟笔记同色 */
-  background: var(--side-panel-bg);
+     靠这层中性面板浮在笔记底色上；半透明模式下随 --side-panel-alpha 露出原生磨玻璃 */
+  background: color-mix(in srgb, var(--side-panel-bg) var(--side-panel-alpha, 100%), transparent);
   border: 1px solid var(--color-border);
   box-shadow: var(--shadow-md);
   min-height: 0;
@@ -1751,6 +2113,184 @@ onBeforeUnmount(() => {
 /* 悬浮标题栏常显时（置顶 / 始终显示）让出顶部位置：8px 上边距 + 40px 标题栏 + 8px 间距 */
 .file-tree.under-titlebar {
   margin-top: 56px;
+}
+
+/* ================================================================
+   iOS Liquid Glass（液体玻璃）质感：
+   清澈通透的高饱和磨砂底座 + 锐利纤细的 1px 玻璃高光棱边 + 克制顶部折射光泽。
+   用独立绝对定位背景层承载 backdrop-filter / overflow:hidden，
+   避免给 .file-tree 自身创建 containing block 而裁切内部 fixed 弹层。
+   ================================================================ */
+.file-tree.is-liquid-glass {
+  background: transparent;
+  border-color: rgba(110, 140, 190, 0.28);
+  box-shadow:
+    0 16px 38px -12px rgba(30, 52, 94, 0.18),
+    0 4px 14px -4px rgba(30, 52, 94, 0.09),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 1px 0 0 rgba(255, 255, 255, 0.68),
+    inset 0 -1.5px 0 rgba(100, 130, 180, 0.18);
+}
+
+.file-tree.is-liquid-glass.is-dark {
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow:
+    0 16px 40px -12px rgba(0, 0, 0, 0.56),
+    0 2px 10px -2px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+}
+
+.file-tree.is-liquid-glass > .tree-head,
+.file-tree.is-liquid-glass > .tree-body,
+.file-tree.is-liquid-glass > :deep(.contribution-graph),
+.file-tree.is-liquid-glass > .tree-foot {
+  position: relative;
+  z-index: 1;
+}
+
+.sidebar-liquid-glass-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+  /* 亮色：按强度动态调节透色比例与折射模糊，低强度偏实色，高强度更晶莹通透 */
+  background:
+    linear-gradient(
+      165deg,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-light, 62%), rgba(255, 255, 255, 0.72)) 0%,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-light, 62%), rgba(235, 244, 255, 0.42)) 48%,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-light, 62%), rgba(220, 232, 255, 0.46)) 100%
+    );
+  backdrop-filter: blur(var(--glass-blur, 28px)) saturate(var(--glass-sat, 202%)) brightness(1.02);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 28px)) saturate(var(--glass-sat, 202%)) brightness(1.02);
+}
+
+.file-tree.is-dark .sidebar-liquid-glass-bg {
+  /* 暗色：深邃清澈的黑曜玻璃底，按强度动态调节通透度与折射模糊 */
+  background:
+    linear-gradient(
+      175deg,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-dark, 50%), rgba(255, 255, 255, 0.07)) 0%,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-dark, 50%), rgba(22, 24, 30, 0.44)) 32%,
+      color-mix(in srgb, var(--side-panel-bg) var(--glass-tint-dark, 50%), rgba(16, 18, 24, 0.52)) 100%
+    );
+  backdrop-filter: blur(var(--glass-blur, 28px)) saturate(var(--glass-sat, 202%)) brightness(1.05);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 28px)) saturate(var(--glass-sat, 202%)) brightness(1.05);
+}
+
+/* 顶部曲面镜面反光 + 底部冷蓝折射回光（随 --glass-sheen 动态调节） */
+.sidebar-liquid-glass-bg::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(115% 28% at 22% 0%, rgba(255, 255, 255, 0.82) 0%, rgba(255, 255, 255, 0.18) 52%, transparent 80%),
+    radial-gradient(95% 28% at 80% 102%, rgba(112, 168, 255, 0.22) 0%, rgba(176, 148, 255, 0.12) 45%, transparent 76%);
+  opacity: var(--glass-sheen, 0.68);
+  pointer-events: none;
+}
+
+.file-tree.is-dark .sidebar-liquid-glass-bg::before {
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.02) 14%, transparent 30%),
+    radial-gradient(75% 22% at 50% 100%, rgba(130, 180, 255, 0.1) 0%, transparent 70%);
+  opacity: var(--glass-sheen, 0.68);
+}
+
+/* 1.5px 棱镜色散玻璃描边环（随 --glass-rim 动态调节） */
+.sidebar-liquid-glass-bg::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: linear-gradient(
+    148deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(96, 165, 250, 0.44) 30%,
+    rgba(167, 139, 250, 0.36) 64%,
+    rgba(255, 255, 255, 0.84) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: var(--glass-rim, 0.66);
+  pointer-events: none;
+}
+
+.file-tree.is-dark .sidebar-liquid-glass-bg::after {
+  padding: 1px;
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(255, 255, 255, 0.1) 32%,
+    rgba(160, 200, 255, 0.08) 68%,
+    rgba(255, 255, 255, 0.2) 100%
+  );
+  opacity: var(--glass-rim, 0.66);
+}
+
+/* 液体玻璃模式下：选中行呈现晶莹浮雕玻璃胶囊（亮色带主题色折射，不与浅底融成一片） */
+.file-tree.is-liquid-glass .tree-row.active {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-primary) 16%, rgba(255, 255, 255, 0.86)) 0%,
+    color-mix(in srgb, var(--color-primary) 10%, rgba(255, 255, 255, 0.62)) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 color-mix(in srgb, var(--color-primary) 14%, transparent),
+    0 2px 10px -2px color-mix(in srgb, var(--color-primary) 26%, transparent),
+    0 0 0 1px color-mix(in srgb, var(--color-primary) 22%, rgba(255, 255, 255, 0.72));
+}
+
+.file-tree.is-liquid-glass.is-dark .tree-row.active {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.13) 0%,
+    rgba(255, 255, 255, 0.065) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 2px 10px -2px rgba(0, 0, 0, 0.38),
+    0 0 0 0.5px rgba(255, 255, 255, 0.12);
+}
+
+/* 快捷色板浮层同步液体玻璃质感 */
+.file-tree.is-liquid-glass .sidebar-color-pop {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.82),
+    rgba(238, 245, 255, 0.7)
+  );
+  border-color: rgba(110, 145, 200, 0.3);
+  box-shadow:
+    0 16px 38px -8px rgba(30, 52, 94, 0.22),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(28px) saturate(210%);
+  -webkit-backdrop-filter: blur(28px) saturate(210%);
+}
+
+.file-tree.is-liquid-glass.is-dark .sidebar-color-pop {
+  background: linear-gradient(
+    170deg,
+    rgba(38, 41, 50, 0.78),
+    rgba(24, 26, 33, 0.7)
+  );
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 16px 38px -6px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.sidebar-color-dot.is-glass {
+  background: linear-gradient(135deg, #ffffff 0%, #8fd3ff 52%, #c9b6ff 100%);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8), 0 1px 3px rgba(64, 132, 255, 0.35);
 }
 
 .file-tree.resizing {
@@ -1832,6 +2372,7 @@ onBeforeUnmount(() => {
 }
 
 .tree-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1839,22 +2380,202 @@ onBeforeUnmount(() => {
   padding: 2px 6px 8px;
 }
 
+/* 侧栏出现时的斜向流光扫过 + 逐行瀑布流弹入 */
+.sidebar-sheen {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.sidebar-sheen::after {
+  content: '';
+  position: absolute;
+  top: -20%;
+  bottom: -20%;
+  left: -85%;
+  width: 68%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--color-primary) 18%, rgba(255, 255, 255, 0.55)),
+    transparent
+  );
+  animation: sidebar-sheen-sweep 580ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes sidebar-sheen-sweep {
+  0% {
+    transform: translateX(0) skewX(-22deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(360%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes sidebar-row-cascade {
+  0% {
+    opacity: 0;
+    transform: translateX(-22px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+.file-tree.is-cascading .tree-head,
+.file-tree.is-cascading .tree-row {
+  animation: sidebar-row-cascade 360ms cubic-bezier(0.34, 1.45, 0.64, 1) both;
+}
+
+.file-tree.is-cascading .tree-head { animation-delay: 20ms; }
+.file-tree.is-cascading .pinned-head { animation-delay: 45ms; }
+.file-tree.is-cascading .root-row { animation-delay: 65ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(1) { animation-delay: 90ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(2) { animation-delay: 116ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(3) { animation-delay: 142ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(4) { animation-delay: 168ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(5) { animation-delay: 194ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(6) { animation-delay: 220ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(7) { animation-delay: 246ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(8) { animation-delay: 272ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(9) { animation-delay: 298ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(10) { animation-delay: 324ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(11) { animation-delay: 350ms; }
+.file-tree.is-cascading .tree-rows .tree-row:nth-child(n + 12) { animation-delay: 376ms; }
+
+.tree-rows {
+  position: static;
+}
+
+.tree-row.tree-row-enter-active {
+  transition:
+    opacity 260ms var(--ease-out) var(--enter-delay, 0ms),
+    transform 320ms cubic-bezier(0.34, 1.45, 0.64, 1) var(--enter-delay, 0ms),
+    filter 260ms var(--ease-out) var(--enter-delay, 0ms),
+    max-height 260ms cubic-bezier(0.22, 1, 0.36, 1) var(--enter-delay, 0ms),
+    min-height 260ms cubic-bezier(0.22, 1, 0.36, 1) var(--enter-delay, 0ms);
+  overflow: hidden;
+}
+
+.tree-row.tree-row-leave-active {
+  transition:
+    opacity 160ms ease,
+    transform 190ms cubic-bezier(0.4, 0, 0.2, 1),
+    filter 160ms ease,
+    max-height 200ms cubic-bezier(0.4, 0, 0.2, 1),
+    min-height 200ms cubic-bezier(0.4, 0, 0.2, 1);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.tree-row.tree-row-enter-from,
+.tree-row.tree-row-leave-to {
+  opacity: 0;
+  transform: translateX(-20px) translateY(-4px) scale(0.9);
+  filter: blur(3px);
+  max-height: 0;
+  min-height: 0;
+}
+
+.tree-row.tree-row-enter-to,
+.tree-row.tree-row-leave-from {
+  opacity: 1;
+  filter: blur(0);
+  max-height: calc(34px * var(--tree-fs-scale, 1));
+}
+
+.tree-hover-indicator {
+  --hover-accent: var(--color-primary);
+  --hover-x: 50%;
+  position: absolute;
+  top: 0;
+  left: 6px;
+  right: 6px;
+  z-index: 0;
+  border-radius: 6px;
+  background:
+    radial-gradient(
+      130px circle at var(--hover-x) 50%,
+      color-mix(in srgb, var(--hover-accent) 24%, transparent),
+      color-mix(in srgb, var(--hover-accent) 9%, transparent) 68%,
+      color-mix(in srgb, var(--hover-accent) 5%, transparent) 100%
+    );
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--hover-accent) 22%, transparent),
+    0 2px 10px -3px color-mix(in srgb, var(--hover-accent) 26%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transform-origin: center center;
+  will-change: transform, opacity;
+  transition:
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1),
+    height 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 150ms var(--ease-out),
+    box-shadow 220ms var(--ease-out);
+}
+
+.tree-hover-indicator::before {
+  content: '';
+  position: absolute;
+  left: 1px;
+  top: 20%;
+  bottom: 20%;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--hover-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--hover-accent) 75%, transparent);
+  transition: background-color 200ms var(--ease-out), box-shadow 200ms var(--ease-out);
+}
+
+.tree-hover-indicator.visible {
+  opacity: 1;
+}
+
+.tree-hover-indicator.instant {
+  transition: opacity 150ms var(--ease-out);
+}
+
 .tree-row {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 4px;
   min-height: calc(24px * var(--tree-fs-scale, 1));
   padding-right: 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
   font-size: calc(12.5px * var(--tree-fs-scale, 1));
   line-height: calc(24px * var(--tree-fs-scale, 1));
   color: var(--color-text);
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.tree-row:hover {
-  background: color-mix(in srgb, var(--color-primary) 9%, transparent);
+/* 邻近行磁吸波纹（类似 macOS Dock 滑动时的连锁起伏） */
+.tree-row:not(.input-row):has(+ .tree-row:not(.input-row):hover),
+.tree-row:not(.input-row):hover + .tree-row:not(.input-row) {
+  transform: translateX(2px);
+}
+
+.tree-row:not(.input-row):has(+ .tree-row:not(.input-row):hover) .row-icon,
+.tree-row:not(.input-row):hover + .tree-row:not(.input-row) .row-icon {
+  transform: scale(1.06);
+}
+
+.tree-row:not(.input-row):active {
+  transform: scale(0.975);
 }
 
 .tree-row.active {
@@ -1949,6 +2670,15 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   color: var(--color-text-secondary);
   background: color-mix(in srgb, var(--color-text-secondary) 12%, transparent);
+  transition:
+    transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    background-color var(--duration-fast) var(--ease-out),
+    box-shadow 200ms var(--ease-out);
+}
+
+.tree-row:not(.input-row):hover .row-count {
+  transform: scale(1.12);
+  box-shadow: 0 0 8px color-mix(in srgb, currentColor 38%, transparent);
 }
 
 .dir-row .row-count {
@@ -2015,11 +2745,19 @@ onBeforeUnmount(() => {
 .row-toggle i {
   font-size: calc(13px * var(--tree-fs-scale, 1));
   color: var(--color-text-secondary);
-  transition: transform var(--duration-fast) var(--ease-out);
+  transition: transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), color var(--duration-fast) var(--ease-out);
 }
 
 .row-toggle i.expanded {
   transform: rotate(90deg);
+}
+
+.tree-row:not(.input-row):hover .row-toggle i:not(.expanded) {
+  transform: translateX(2.5px) scale(1.12);
+}
+
+.tree-row:not(.input-row):hover .row-toggle i.expanded {
+  transform: rotate(90deg) scale(1.15);
 }
 
 .dir-row .row-toggle i {
@@ -2034,6 +2772,19 @@ onBeforeUnmount(() => {
   font-size: calc(14px * var(--tree-fs-scale, 1));
   flex-shrink: 0;
   color: var(--color-text-secondary);
+  transition:
+    transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    color var(--duration-fast) var(--ease-out),
+    filter 200ms var(--ease-out);
+}
+
+.tree-row:not(.input-row):hover .row-icon {
+  transform: translateX(4px) scale(1.22) rotate(-6deg);
+  filter: drop-shadow(0 0 5px color-mix(in srgb, currentColor 45%, transparent));
+}
+
+.note-row:hover .row-icon {
+  transform: translateX(4px) scale(1.18) rotate(5deg);
 }
 
 .row-icon.muted {
@@ -2046,6 +2797,11 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color var(--duration-fast) var(--ease-out);
+}
+
+.tree-row:not(.input-row):hover .row-label {
+  transform: translateX(5px);
 }
 
 /* 拖拽排序：目录同级排序 + 笔记同级排序 / 拖进目录 */
@@ -2123,14 +2879,29 @@ onBeforeUnmount(() => {
 }
 
 .row-actions {
-  display: none;
+  display: flex;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
+  max-width: 0;
+  margin-left: -4px;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(8px) scale(0.85);
+  pointer-events: none;
+  transition:
+    max-width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-left 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms var(--ease-out),
+    transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .tree-row:hover .row-actions {
-  display: flex;
+  max-width: 48px;
+  margin-left: 0;
+  opacity: 1;
+  transform: translateX(0) scale(1);
+  pointer-events: auto;
 }
 
 .row-actions i {
@@ -2139,12 +2910,22 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   color: var(--color-text-secondary);
   opacity: 0.75;
+  transition:
+    opacity var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .row-actions i:hover {
   opacity: 1;
   background: color-mix(in srgb, var(--color-text-secondary) 18%, transparent);
   color: var(--color-text);
+  transform: scale(1.12);
+}
+
+.row-actions i:active {
+  transform: scale(0.92);
 }
 
 .note-lock {
@@ -2234,16 +3015,29 @@ onBeforeUnmount(() => {
   background: transparent;
   color: var(--color-text-secondary);
   cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .foot-icon-btn i {
   font-size: calc(14px * var(--tree-fs-scale, 1));
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .foot-icon-btn:hover {
   background: color-mix(in srgb, var(--color-text-secondary) 12%, transparent);
   color: var(--color-text);
+  transform: translateY(-1px);
+}
+
+.foot-icon-btn:active {
+  transform: scale(0.92);
+}
+
+.foot-icon-btn:hover .i-mdi-cog-outline {
+  transform: rotate(30deg);
 }
 
 .foot-icon-btn.active {
@@ -2333,6 +3127,105 @@ onBeforeUnmount(() => {
 
 .sidebar-color-pop-close:hover {
   background: color-mix(in srgb, var(--color-text-secondary) 14%, transparent);
+  color: var(--color-text);
+}
+
+.sidebar-theme-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.sidebar-theme-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-text-secondary) 8%, transparent);
+  color: var(--color-text-secondary);
+  font-size: calc(11px * var(--tree-fs-scale, 1));
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
+}
+
+.sidebar-theme-btn i {
+  font-size: calc(12.5px * var(--tree-fs-scale, 1));
+  flex-shrink: 0;
+}
+
+.sidebar-theme-btn:hover {
+  background: color-mix(in srgb, var(--color-text-secondary) 14%, transparent);
+  color: var(--color-text);
+}
+
+.sidebar-theme-btn.active {
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary) 42%, transparent);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.sidebar-glass-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px 7px;
+  border-bottom: 1px solid var(--color-border);
+  font-size: calc(11px * var(--tree-fs-scale, 1));
+  color: var(--color-text-secondary);
+}
+
+.sidebar-glass-slider-label {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.sidebar-glass-slider {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  margin: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text-secondary) 24%, transparent);
+  outline: none;
+  cursor: pointer;
+}
+
+.sidebar-glass-slider::-webkit-slider-thumb {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1.5px solid var(--color-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out);
+}
+
+.sidebar-glass-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+}
+
+.sidebar-glass-slider-val {
+  flex-shrink: 0;
+  min-width: 28px;
+  text-align: right;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: calc(10.5px * var(--tree-fs-scale, 1));
   color: var(--color-text);
 }
 
@@ -2936,5 +3829,39 @@ onBeforeUnmount(() => {
 
 .tp-btn.danger:hover {
   background: color-mix(in srgb, #e5484d 12%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .file-tree.is-cascading .tree-head,
+  .file-tree.is-cascading .tree-row,
+  .sidebar-sheen::after {
+    animation: none !important;
+  }
+
+  .tree-hover-indicator,
+  .tree-row,
+  .tree-row-enter-active,
+  .tree-row-leave-active,
+  .row-icon,
+  .row-label,
+  .row-toggle i,
+  .row-count,
+  .row-actions,
+  .row-actions i,
+  .foot-icon-btn,
+  .foot-icon-btn i {
+    transition: none !important;
+  }
+
+  .tree-row:not(.input-row):has(+ .tree-row:not(.input-row):hover),
+  .tree-row:not(.input-row):hover + .tree-row:not(.input-row),
+  .tree-row:not(.input-row):hover .row-icon,
+  .tree-row:not(.input-row):hover .row-label,
+  .tree-row:not(.input-row):hover .row-count,
+  .tree-row:not(.input-row):active,
+  .foot-icon-btn:hover,
+  .foot-icon-btn:active {
+    transform: none !important;
+  }
 }
 </style>

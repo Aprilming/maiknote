@@ -10,6 +10,12 @@ import { useWebdavSync } from '@/composables/useWebdavSync'
  * 笔记只有 createdAt / updatedAt 两个时间戳，edited 之后旧日期会被覆盖，
  * 所以这里把「某篇笔记在哪几天被写过」沉淀到 localStorage，历史才不会丢。
  */
+const props = withDefaults(defineProps<{
+  animating?: boolean
+}>(), {
+  animating: false,
+})
+
 const { t } = useI18n()
 const noteStore = useNoteStore()
 const workspaceStore = useWorkspaceStore()
@@ -120,17 +126,23 @@ const cells = computed(() => {
   start.setDate(start.getDate() - 364)
   start.setDate(start.getDate() - start.getDay()) // 对齐到周日，列即一周
 
-  const list: { key: string; label: string; count: number; level: number }[] = []
+  const list: { key: string; label: string; count: number; level: number; delay: number }[] = []
   const cursor = new Date(start)
+  let idx = 0
   while (cursor <= today) {
     const key = dayKey(cursor.getTime())
     const count = dayCounts.value.get(key) ?? 0
+    const col = Math.floor(idx / 7)
+    const row = idx % 7
     list.push({
       key,
       label: t('activity.dateLabel', { month: cursor.getMonth() + 1, day: cursor.getDate() }),
       count,
       level: levelOf(count),
+      // 从左到右带轻微斜向波纹的入场延迟
+      delay: 60 + col * 6 + row * 10,
     })
+    idx += 1
     cursor.setDate(cursor.getDate() + 1)
   }
   return list
@@ -182,7 +194,7 @@ const syncLabel = computed(() => {
 </script>
 
 <template>
-  <section class="contribution-graph">
+  <section class="contribution-graph" :class="{ 'is-animating': props.animating }">
     <!-- 同步进行中：热力图上方显示当前空间的同步进度 -->
     <div v-if="syncSpaceId" class="cg-sync">
       <div class="cg-sync-head">
@@ -217,6 +229,7 @@ const syncLabel = computed(() => {
         :key="cell.key"
         class="cg-cell"
         :class="`l${cell.level}`"
+        :style="props.animating ? { '--cg-delay': `${cell.delay}ms` } : undefined"
         :title="cellTitle(cell)"
       ></span>
     </div>
@@ -336,16 +349,95 @@ const syncLabel = computed(() => {
 }
 
 .cg-cell {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 1;
   border-radius: 1px;
   background-color: var(--cg-empty);
-  transition: background-color var(--duration-fast) var(--ease-out);
+  transition:
+    background-color var(--duration-fast) var(--ease-out),
+    transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.cg-grid .cg-cell:hover {
+  z-index: 2;
+  transform: scale(1.55);
 }
 
 .cg-cell.l1 { background-color: var(--cg-1); }
 .cg-cell.l2 { background-color: var(--cg-2); }
 .cg-cell.l3 { background-color: var(--cg-3); }
 .cg-cell.l4 { background-color: var(--cg-4); }
+
+/* 侧栏出现时：热力图标题上浮 + 格子按斜向波浪依次弹亮点亮 */
+@keyframes cg-head-in {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cg-cell-wave {
+  0% {
+    opacity: 0;
+    transform: scale(0.15);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.28);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes cg-cell-glow {
+  0% {
+    opacity: 0;
+    transform: scale(0.15);
+    box-shadow: none;
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.42);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--color-primary) 75%, transparent);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: none;
+  }
+}
+
+.contribution-graph.is-animating .cg-head {
+  animation: cg-head-in 300ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+.contribution-graph.is-animating .cg-grid .cg-cell {
+  animation: cg-cell-wave 340ms cubic-bezier(0.34, 1.56, 0.64, 1) var(--cg-delay, 0ms) both;
+}
+
+.contribution-graph.is-animating .cg-grid .cg-cell.l1,
+.contribution-graph.is-animating .cg-grid .cg-cell.l2,
+.contribution-graph.is-animating .cg-grid .cg-cell.l3,
+.contribution-graph.is-animating .cg-grid .cg-cell.l4 {
+  animation: cg-cell-glow 380ms cubic-bezier(0.34, 1.56, 0.64, 1) var(--cg-delay, 0ms) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .contribution-graph.is-animating .cg-head,
+  .contribution-graph.is-animating .cg-grid .cg-cell {
+    animation: none !important;
+  }
+
+  .cg-grid .cg-cell:hover {
+    transform: none !important;
+  }
+}
 </style>

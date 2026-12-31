@@ -122,51 +122,63 @@ export const useAssistantsStore = defineStore('assistants', () => {
     return crypto.randomUUID()
   }
 
+  // 并发去重：避免多处同时触发重复的 iCloud 文件读取与钥匙串查询
+  let loadingPromise: Promise<void> | null = null
+
   /**
    * Load assistants from iCloud file
    */
-  async function loadAssistants(): Promise<void> {
-    try {
-      const path = await getICloudPath()
-      const content = await invoke<string>('read_assistants', { basePath: path })
+  async function loadAssistants(force = false): Promise<void> {
+    if (isLoaded.value && !force) return
+    if (loadingPromise) return loadingPromise
 
-      if (content) {
-        const parsed = JSON.parse(content)
-        assistants.value = (parsed.assistants || []).map((a: Record<string, unknown>) => ({
-          ...a,
-          searchEnabled: a.searchEnabled === true,
-        })) as Assistant[]
+    loadingPromise = (async () => {
+      try {
+        const path = await getICloudPath()
+        const content = await invoke<string>('read_assistants', { basePath: path })
 
-        // Load AI config from iCloud
-        if (parsed.aiConfig) {
-          aiUrl.value = parsed.aiConfig.url || defaultAiConfig.url
-          aiKey.value = parsed.aiConfig.key || defaultAiConfig.key
-          aiModel.value = parsed.aiConfig.model || defaultAiConfig.model
-          aiConfigExists.value = true
+        if (content) {
+          const parsed = JSON.parse(content)
+          assistants.value = (parsed.assistants || []).map((a: Record<string, unknown>) => ({
+            ...a,
+            searchEnabled: a.searchEnabled === true,
+          })) as Assistant[]
+
+          // Load AI config from iCloud
+          if (parsed.aiConfig) {
+            aiUrl.value = parsed.aiConfig.url || defaultAiConfig.url
+            aiKey.value = parsed.aiConfig.key || defaultAiConfig.key
+            aiModel.value = parsed.aiConfig.model || defaultAiConfig.model
+            aiConfigExists.value = true
+          }
+
+          // Load Baidu search key from iCloud
+          if (parsed.baiduSearchKey) {
+            baiduSearchKey.value = parsed.baiduSearchKey
+          }
+
+          // Key 只存在钥匙串：老版本写在这个文件里的明文搬过去，再把文件重写一次
+          const legacyAiKey = typeof parsed.aiConfig?.key === 'string' ? parsed.aiConfig.key : ''
+          const legacyBaiduKey = typeof parsed.baiduSearchKey === 'string' ? parsed.baiduSearchKey : ''
+          // 这里要 await：Settings 的 onMounted 会在 loadAssistants() 之后立刻把这两个值
+          // 同步进 settingStore，钥匙串还没读完就同步会把真实 Key 覆盖成空串
+          aiKey.value = await hydrateSecret(SECRET_AI_KEY, legacyAiKey)
+          baiduSearchKey.value = await hydrateSecret(SECRET_BAIDU_KEY, legacyBaiduKey)
+          if (legacyAiKey || legacyBaiduKey) void saveAssistants()
         }
 
-        // Load Baidu search key from iCloud
-        if (parsed.baiduSearchKey) {
-          baiduSearchKey.value = parsed.baiduSearchKey
-        }
-
-        // Key 只存在钥匙串：老版本写在这个文件里的明文搬过去，再把文件重写一次
-        const legacyAiKey = typeof parsed.aiConfig?.key === 'string' ? parsed.aiConfig.key : ''
-        const legacyBaiduKey = typeof parsed.baiduSearchKey === 'string' ? parsed.baiduSearchKey : ''
-        // 这里要 await：Settings 的 onMounted 会在 loadAssistants() 之后立刻把这两个值
-        // 同步进 settingStore，钥匙串还没读完就同步会把真实 Key 覆盖成空串
-        aiKey.value = await hydrateSecret(SECRET_AI_KEY, legacyAiKey)
-        baiduSearchKey.value = await hydrateSecret(SECRET_BAIDU_KEY, legacyBaiduKey)
-        if (legacyAiKey || legacyBaiduKey) void saveAssistants()
+        isLoaded.value = true
+      } catch (e) {
+        // 首次加载失败时回退默认助手；已有数据时（如 force 刷新失败）保留现有配置，避免误清空
+        console.error('Failed to load assistants, using defaults:', e)
+        if (!isLoaded.value) assistants.value = [...defaultAssistants]
+        // 不置 isLoaded，允许下次调用重试
+      } finally {
+        loadingPromise = null
       }
+    })()
 
-      isLoaded.value = true
-    } catch (e) {
-      // If file doesn't exist or read fails, use default assistants
-      console.error('Failed to load assistants, using defaults:', e)
-      assistants.value = [...defaultAssistants]
-      isLoaded.value = true
-    }
+    return loadingPromise
   }
 
   /**

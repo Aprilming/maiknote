@@ -16,6 +16,7 @@ import { copyText } from '@/utils/clipboard'
 import { sanitizePathSegment, fileNameForTitle } from '@/utils/notePath'
 import { noteColorOptionsFor } from '@/utils/noteColors'
 import { adaptNoteColor } from '@/utils/noteColorTheme'
+import { createWheelSwipeNavigator } from '@/utils/wheelSwipeNav'
 
 const noteStore = useNoteStore()
 const directoryStore = useDirectoryStore()
@@ -52,6 +53,7 @@ const noteFrameStyle = computed(() => {
   return {
     '--note-border-width': `${width}px`,
     '--note-radius': '8px',
+    '--note-frame-ring': width > 0 ? '0 0 0 1px color-mix(in srgb, var(--color-text) 7%, transparent)' : 'none',
   }
 })
 
@@ -72,6 +74,21 @@ const sourceTextareaRef = ref<HTMLTextAreaElement | null>(null)
 
 // 删除动画状态
 const vortexDeleting = ref(false)
+// 删除动画的 WAAPI 句柄：fill:'forwards' 会在动画结束后持续把 wrapper 钉在透明态，
+// 必须显式 cancel，否则复用的 wrapper 在切换笔记后仍是 opacity:0（正文看起来空白）
+let vortexWrapperAnim: Animation | null = null
+let vortexWrapperEl: HTMLElement | null = null
+
+function cleanupVortexWrapper() {
+  if (vortexWrapperAnim) {
+    vortexWrapperAnim.cancel()
+    vortexWrapperAnim = null
+  }
+  if (vortexWrapperEl) {
+    vortexWrapperEl.style.transformOrigin = ''
+    vortexWrapperEl = null
+  }
+}
 
 function handleVortexDelete() {
   if (vortexDeleting.value) return
@@ -85,29 +102,37 @@ function handleVortexDelete() {
     return
   }
 
+  // 尊重系统「减少动态效果」设置：快速淡出后直接删除
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+    noteStore.deleteNote(id)
+    return
+  }
+
   vortexDeleting.value = true
   noteStore.setDeletingNoteId(id)
 
-  const DURATION = 900
+  const DURATION = 980
   const wrapper = container.querySelector('.editor-content-wrapper') as HTMLElement | null
   const host = wrapper?.parentElement ?? container
   if (getComputedStyle(host).position === 'static') {
     host.style.position = 'relative'
   }
 
-  // 1) 正文：向左下塌陷、虚化、淡出，和粒子流向同一个出口
+  // 1) 正文纸面：前段轻微蓄力，随后向左下角回收站出口加速坍缩淡出（纯 GPU 合成不掉帧）
+  cleanupVortexWrapper()
   if (wrapper) {
-    // 与粒子同一条非线性节奏：先撑住不动，42% 之后才塌
-    wrapper.animate([
-      { transform: 'translate(0, 0) scale(1)', filter: 'blur(0px)', opacity: 1, offset: 0 },
-      { transform: 'translate(-1px, 1px) scale(0.9995)', filter: 'blur(0.15px)', opacity: 0.97, offset: 0.42 },
-      { transform: 'translate(-6px, 6px)', filter: 'blur(1.1px)', opacity: 0.8, offset: 0.58 },
-      { transform: 'translate(-20px, 20px) scale(0.985)', filter: 'blur(3px)', opacity: 0.35, offset: 0.82 },
-      { transform: 'translate(-40px, 40px) scale(0.96)', filter: 'blur(5px)', opacity: 0, offset: 1 },
+    wrapper.style.transformOrigin = '5% 95%'
+    vortexWrapperEl = wrapper
+    vortexWrapperAnim = wrapper.animate([
+      { transform: 'translate3d(0, 0, 0) scale(1) rotate(0deg)', opacity: 1, offset: 0 },
+      { transform: 'translate3d(-3px, 3px, 0) scale(0.99) rotate(-0.4deg)', opacity: 0.94, offset: 0.34 },
+      { transform: 'translate3d(-18px, 18px, 0) scale(0.9) rotate(-2deg)', opacity: 0.65, offset: 0.58 },
+      { transform: 'translate3d(-44px, 44px, 0) scale(0.76) rotate(-4deg)', opacity: 0.2, offset: 0.82 },
+      { transform: 'translate3d(-68px, 68px, 0) scale(0.62) rotate(-5.5deg)', opacity: 0, offset: 1 },
     ], { duration: DURATION, easing: 'linear', fill: 'forwards' })
   }
 
-  // 2) 彩色粒子漏斗：全部从正文区域汇向左下角的一个汇聚点，越接近出口越挤、越密
+  // 2) 卷曲涡流沙云 + 左下角回收站漏斗虹吸（预烘焙 32x24 涡流场 O(1) 查表，满帧丝滑）
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const rect = host.getBoundingClientRect()
   const width = rect.width
@@ -124,6 +149,7 @@ function handleVortexDelete() {
   const ctx = canvas.getContext('2d')
   if (!ctx) {
     canvas.remove()
+    cleanupVortexWrapper()
     vortexDeleting.value = false
     noteStore.setDeletingNoteId(null)
     return
@@ -138,147 +164,206 @@ function handleVortexDelete() {
     h: Math.min(height, srcRect.height),
   }
 
-  // 漏斗出口：左下角内侧
+  // 漏斗出口：左下角内侧（指向回收站按钮）
   const apex = { x: width * 0.05, y: height * 0.95 }
+  const isDarkTheme = currentTheme.value === 'dark'
 
-  // 彩色但克制：一组挑选过的色相，避免纯彩虹的廉价感
-  const PALETTE = ['#6366f1', '#8b5cf6', '#d946ef', '#ec4899', '#fb7185', '#f59e0b', '#22d3ee', '#38bdf8']
+  // 一次性噪声函数：驱动岛屿诞生次序 + 32x24 卷曲涡流查找表
+  const seedOffset = Math.random() * 100
+  const hash2 = (ix: number, iy: number) => {
+    const h = Math.sin(ix * 127.1 + iy * 311.7 + seedOffset) * 43758.5453123
+    return h - Math.floor(h)
+  }
+  const noise2 = (x: number, y: number) => {
+    const ix = Math.floor(x)
+    const iy = Math.floor(y)
+    const fx = x - ix
+    const fy = y - iy
+    const ux = fx * fx * (3 - 2 * fx)
+    const uy = fy * fy * (3 - 2 * fy)
+    const a = hash2(ix, iy)
+    const b = hash2(ix + 1, iy)
+    const c = hash2(ix, iy + 1)
+    const d = hash2(ix + 1, iy + 1)
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy
+  }
+  const fbm2 = (x: number, y: number) =>
+    noise2(x, y) * 0.68 + noise2(x * 2.05 + 11.4, y * 2.05 + 5.7) * 0.32
 
-  const COUNT = Math.round(Math.min(900, Math.max(380, (box.w * box.h) / 900)))
-  type Particle = {
-    // 起点（正文区域随机）
+  // 预计算 32x24 卷曲涡流速度场（Float32Array，每帧 O(1) 查表零开销）
+  const GRID_W = 32
+  const GRID_H = 24
+  const fieldVx = new Float32Array(GRID_W * GRID_H)
+  const fieldVy = new Float32Array(GRID_W * GRID_H)
+  for (let gy = 0; gy < GRID_H; gy++) {
+    for (let gx = 0; gx < GRID_W; gx++) {
+      const angle = (fbm2(gx * 0.22, gy * 0.22) - 0.5) * Math.PI * 4.2
+      const idx = gy * GRID_W + gx
+      fieldVx[idx] = Math.cos(angle) * 145
+      fieldVy[idx] = Math.sin(angle) * 145
+    }
+  }
+  const invW = (GRID_W - 1) / Math.max(1, width)
+  const invH = (GRID_H - 1) / Math.max(1, height)
+
+  const PALETTE = isDarkTheme
+    ? ['#818cf8', '#a78bfa', '#e879f9', '#f472b6', '#fb7185', '#fbbf24', '#34d399', '#38bdf8']
+    : ['#6366f1', '#8b5cf6', '#d946ef', '#ec4899', '#fb7185', '#f59e0b', '#10b981', '#0ea5e9']
+
+  const COUNT = Math.round(Math.min(860, Math.max(560, (box.w * box.h) / 700)))
+  type SandGrain = {
+    x: number
+    y: number
+    tx: number
+    ty: number
+    vx: number
+    vy: number
     sx: number
     sy: number
-    // 出口附近的抖动半径，让漏斗有厚度而不是一根线
+    cx: number
+    cy: number
     neck: number
-    // 弧线弯曲量（垂直于出口方向的控制点偏移）
-    bow: number
-    delay: number
+    birth: number
     size: number
     color: string
-    glow: boolean
-    wobbleAmp: number
-    wobblePhase: number
-    wobbleFreq: number
+    twinkle: boolean
+    phase: number
   }
 
-  const particles: Particle[] = []
+  const grains: SandGrain[] = []
   for (let i = 0; i < COUNT; i++) {
-    particles.push({
-      sx: box.x + Math.random() * box.w,
-      sy: box.y + Math.random() * box.h,
-      neck: 1.5 + Math.random() * 9,
-      // 统一偏向一侧的弯曲（少量反向增加层次），整体像被卷入而不是直线吸过去
-      // 弧度要一眼看得出来：控制点偏移到弦长的 22%~56%，且 92% 朝同一侧，形成整体卷动方向
-      bow: (0.22 + Math.random() * 0.34) * (Math.random() < 0.92 ? 1 : -1),
-      // 起点越靠左上，越晚出发，形成连续不断的流
-      delay: Math.random() * 0.28,
-      size: 0.8 + Math.random() * 1.9,
-      color: PALETTE[Math.floor(Math.random() * PALETTE.length)],
-      glow: Math.random() < 0.22,
-      wobbleAmp: 2 + Math.random() * 8,
-      wobblePhase: Math.random() * Math.PI * 2,
-      wobbleFreq: 3 + Math.random() * 4,
+    const inContent = i < COUNT * 0.72
+    const rx = inContent ? 0.03 + Math.random() * 0.88 : Math.random()
+    const ry = inContent ? 0.03 + Math.random() * 0.86 : Math.random()
+    const sx = box.x + rx * box.w
+    const sy = box.y + ry * box.h
+
+    // 预计算指向左下角出口的弧线控制点（92% 同向卷入，形成漏斗弧度）
+    const dx = apex.x - sx
+    const dy = apex.y - sy
+    const len = Math.hypot(dx, dy) || 1
+    const nx = -dy / len
+    const ny = dx / len
+    const bow = (0.2 + Math.random() * 0.3) * (Math.random() < 0.92 ? 1 : -0.6)
+    const cx = sx + dx * 0.5 + nx * len * bow
+    const cy = sy + dy * 0.5 + ny * len * bow
+
+    // 按噪声岛屿分布错峰启程，兼顾有机起势与连绵漏斗流
+    const islandNoise = fbm2(rx * 3.8, ry * 3.8)
+    const birth = Math.max(0, Math.min(0.26, islandNoise * 0.22 + Math.random() * 0.06))
+
+    const hueBand = (rx * 0.65 + ry * 0.35 + (Math.random() - 0.5) * 0.34 + 1) % 1
+    const color = PALETTE[Math.floor(hueBand * PALETTE.length) % PALETTE.length]
+    const twinkle = Math.random() < 0.28
+
+    grains.push({
+      x: sx,
+      y: sy,
+      tx: sx,
+      ty: sy,
+      vx: 0,
+      vy: 0,
+      sx,
+      sy,
+      cx,
+      cy,
+      neck: 1.5 + Math.random() * 8,
+      birth,
+      size: twinkle ? 1.8 + Math.random() * 1.4 : 1.3 + Math.random() * 1.4,
+      color,
+      twinkle,
+      phase: Math.random() * Math.PI * 2,
     })
   }
 
-  // 非线性时间曲线：前半段几乎被「吸住」原地悬停，过了 42% 才猛烈加速冲进出口
+  // 非线性虹吸曲线：前 34% 在卷曲涡流中舒展扰动，之后猛烈加速沿着漏斗弧线冲进左下角出口
   const easeOf = (t: number) => {
-    const HOLD = 0.42
-    if (t <= HOLD) return 0.05 * Math.pow(t / HOLD, 2.2)
-    return 0.05 + 0.95 * Math.pow((t - HOLD) / (1 - HOLD), 2.8)
-  }
-
-  // 单个粒子在进度 t 时的位置：以「起点 → 出口」为弦做二次贝塞尔，中途向一侧鼓出去，
-  // 所以每条流都是带弧度的曲线；横向摆动幅度随接近出口收窄，形成漏斗收口
-  const posAt = (particle: Particle, t: number) => {
-    const ease = easeOf(t)
-    const shrink = 1 - ease
-    const dx = apex.x - particle.sx
-    const dy = apex.y - particle.sy
-    const len = Math.hypot(dx, dy) || 1
-    // 垂直于弦的单位向量，控制点沿它偏移 → 弧线
-    const nx = -dy / len
-    const ny = dx / len
-    // 控制点压向弦的中点：这样弧线的最鼓处在半程，视觉上是一段明显的弯
-    const cx = particle.sx + dx * 0.5 + nx * len * particle.bow
-    const cy = particle.sy + dy * 0.5 + ny * len * particle.bow
-    const inv = 1 - ease
-    const bezX = inv * inv * particle.sx + 2 * inv * ease * cx + ease * ease * apex.x
-    const bezY = inv * inv * particle.sy + 2 * inv * ease * cy + ease * ease * apex.y
-
-    const wobble = Math.sin(t * Math.PI * particle.wobbleFreq + particle.wobblePhase)
-    const spread = particle.neck * shrink * shrink
-    return {
-      x: bezX + wobble * particle.wobbleAmp * shrink + spread,
-      y: bezY + Math.cos(t * Math.PI * particle.wobbleFreq * 0.8 + particle.wobblePhase) * particle.wobbleAmp * 0.6 * shrink,
-    }
+    const HOLD = 0.34
+    if (t <= HOLD) return 0.06 * Math.pow(t / HOLD, 2.0)
+    return 0.06 + 0.94 * Math.pow((t - HOLD) / (1 - HOLD), 2.5)
   }
 
   let rafId = 0
   const startedAt = performance.now()
+  let lastTime = startedAt
 
   const tick = (now: number) => {
+    const dt = Math.min(0.04, Math.max(0.004, (now - lastTime) / 1000))
+    lastTime = now
     const elapsed = now - startedAt
     const p = Math.min(1, elapsed / DURATION)
-    ctx.clearRect(0, 0, width, height)
 
-    for (const particle of particles) {
-      const local = (p - particle.delay) / (1 - particle.delay)
-      if (local <= 0) {
-        // 还没出发：原地微微颤动，像被吸力扰动
-        if (p > 0) {
-          ctx.globalAlpha = 0.32
-          ctx.fillStyle = particle.color
+    ctx.clearRect(0, 0, width, height)
+    ctx.lineCap = 'round'
+
+    const trailFollow = 1 - Math.exp(-18 * dt)
+    const shiftX = Math.floor(p * 8)
+
+    for (let i = 0; i < grains.length; i++) {
+      const pt = grains[i]
+      if (p < pt.birth) {
+        // 启程前在原地轻微扰动，预告即将被吸走
+        if (p > 0.01) {
+          ctx.globalAlpha = 0.38
+          ctx.fillStyle = pt.color
           ctx.fillRect(
-            particle.sx + Math.sin(p * 8 + particle.wobblePhase) * 1.2,
-            particle.sy + Math.cos(p * 7 + particle.wobblePhase) * 1.2,
-            particle.size,
-            particle.size
+            pt.sx + Math.sin(p * 12 + pt.phase) * 1.4,
+            pt.sy + Math.cos(p * 11 + pt.phase) * 1.4,
+            pt.size,
+            pt.size
           )
         }
         continue
       }
 
-      const t = Math.min(1, local)
-      const head = posAt(particle, t)
-      const ease = easeOf(t)
-      // 冲刺阶段的拖尾更长，速度感才看得出来（同一帧里快的地方尾迹更长）
-      const sprint = t <= 0.42 ? 0 : Math.min(1, (t - 0.42) / 0.28)
-      const tail = posAt(particle, Math.max(0, t - (0.035 + 0.11 * sprint)))
+      const t = Math.min(1, (p - pt.birth) / (1 - pt.birth))
+      const u = easeOf(t)
+      const inv = 1 - u
 
-      // 越接近出口越亮，最后 12% 迅速消失
-      const shrink = 1 - ease
-      const brightness = 0.4 + 0.6 * (1 - shrink)
+      // 1) 左下角漏斗贝塞尔主轨迹
+      const funnelX = inv * inv * pt.sx + 2 * inv * u * pt.cx + u * u * apex.x
+      const funnelY = inv * inv * pt.sy + 2 * inv * u * pt.cy + u * u * apex.y
+
+      // 2) 叠加 2D 卷曲涡流偏移：前中段沙云在卷曲涡流中成团翻卷，接近左下角出口时迅速收束归零
+      const gx = (Math.max(0, Math.min(GRID_W - 1, Math.floor(pt.x * invW))) + shiftX) & (GRID_W - 1)
+      const gy = Math.max(0, Math.min(GRID_H - 1, Math.floor(pt.y * invH)))
+      const idx = gy * GRID_W + gx
+      const curlEnvelope = Math.sin(t * Math.PI) * inv * 0.38
+      pt.vx += (fieldVx[idx] - pt.vx) * 0.14
+      pt.vy += (fieldVy[idx] - pt.vy) * 0.14
+
+      const nextX = funnelX + pt.vx * curlEnvelope + pt.neck * inv * inv
+      const nextY = funnelY + pt.vy * curlEnvelope
+
+      pt.x = nextX
+      pt.y = nextY
+      // 拖尾平滑追随头部：前段细密星砂，冲刺段自动拉出凌厉的漏斗流光拖尾
+      pt.tx += (pt.x - pt.tx) * trailFollow
+      pt.ty += (pt.y - pt.ty) * trailFollow
+
+      const fadeIn = t < 0.08 ? t / 0.08 : 1
       const fadeOut = t > 0.88 ? Math.max(0, 1 - (t - 0.88) / 0.12) : 1
-      const alpha = brightness * fadeOut
-      if (alpha <= 0.012) continue
+      const brightness = 0.55 + 0.45 * u
+      const spark = pt.twinkle ? 0.6 + 0.4 * Math.sin(t * 24 + pt.phase) : 1
+      const alpha = fadeIn * fadeOut * brightness * spark
+      if (alpha <= 0.02) continue
 
-      const size = particle.size * (1 - t * 0.45)
+      const s = pt.size * (1 - t * 0.4)
+      if (s <= 0.28) continue
 
-      if (particle.glow) {
-        ctx.globalAlpha = alpha * 0.18
-        ctx.fillStyle = particle.color
-        ctx.beginPath()
-        ctx.arc(head.x, head.y, size * 1.9, 0, Math.PI * 2)
-        ctx.fill()
-      }
-
-      // 拖尾 + 亮头：每帧上千个渐变太贵，用低透明度线 + 实心亮头做出同样的流动感
-      ctx.globalAlpha = alpha * 0.55
-      ctx.strokeStyle = particle.color
-      ctx.lineWidth = size * 0.8
-      ctx.lineCap = 'round'
+      // 纤细流光拖尾
+      ctx.globalAlpha = alpha * 0.68
+      ctx.strokeStyle = pt.color
+      ctx.lineWidth = s * 0.85
       ctx.beginPath()
-      ctx.moveTo(tail.x, tail.y)
-      ctx.lineTo(head.x, head.y)
+      ctx.moveTo(pt.tx, pt.ty)
+      ctx.lineTo(pt.x, pt.y)
       ctx.stroke()
 
+      // 亮核粒子头（闪烁星砂带白光芯）
       ctx.globalAlpha = alpha
-      ctx.fillStyle = particle.color
-      ctx.beginPath()
-      ctx.arc(head.x, head.y, size * 0.62, 0, Math.PI * 2)
-      ctx.fill()
+      ctx.fillStyle = pt.twinkle ? '#ffffff' : pt.color
+      ctx.fillRect(pt.x - s * 0.55, pt.y - s * 0.55, s * 1.1, s * 1.1)
     }
 
     ctx.globalAlpha = 1
@@ -293,17 +378,19 @@ function handleVortexDelete() {
   setTimeout(() => {
     cancelAnimationFrame(rafId)
     canvas.remove()
-  }, DURATION + 120)
+  }, DURATION + 80)
 
   // --- 动画结束后执行实际删除 ---
-  setTimeout(() => {
+  setTimeout(async () => {
     vortexDeleting.value = false
     if (noteStore.currentNoteId === id) {
-      noteStore.deleteNote(id)
+      await noteStore.deleteNote(id)
     } else {
       noteStore.setDeletingNoteId(null)
     }
-  }, DURATION + 40)
+    // 兜底：如果删除后没有切换笔记（失败/未切走），也要把 wrapper 从透明态恢复
+    if (noteStore.currentNoteId === id) cleanupVortexWrapper()
+  }, DURATION + 30)
 }
 
 // 当前笔记是否锁定
@@ -414,12 +501,16 @@ async function handlePathClick() {
 }
 
 onUnmounted(() => {
+  cleanupVortexWrapper()
   if (pathFeedbackTimer) clearTimeout(pathFeedbackTimer)
+  if (switchAnimRaf !== null) {
+    cancelAnimationFrame(switchAnimRaf)
+    switchAnimRaf = null
+  }
 })
 
-// 外部改了正文（顶部标题栏重命名会改正文首行）时，同步回编辑器并重新挂载 Tiptap
+// 外部改了正文（顶部标题栏重命名会改正文首行）时，通知 TiptapEditor 原地重置文档
 const editorResetKey = ref(0)
-const editorKey = computed(() => `${currentNote.value?.id ?? 'none'}:${editorResetKey.value}`)
 
 watch(
   () => currentNote.value?.content,
@@ -431,7 +522,7 @@ watch(
   }
 )
 
-// 重试读取成功：强制同步 store 恢复后的正文并重建编辑器，避免残留空串写回原文件
+// 重试读取成功：强制同步 store 恢复后的正文并重置编辑器状态，避免残留空串写回原文件
 watch(
   () => noteStore.noteReloadToken,
   () => {
@@ -441,9 +532,37 @@ watch(
 )
 
 
-// 导航方向由 store 统一维护（noteStore.navDirection），模板直接绑定，用于滑动过渡动画
+// 导航方向由 store 统一维护（noteStore.navDirection），用于切页微动效
 // 追踪目录切换，用于决定垂直滑动方向
 let pendingDirChange: 'up' | 'down' | null = null
+const editorContentWrapperRef = ref<HTMLElement | null>(null)
+const switchAnimClass = ref<string>('')
+let switchAnimRaf: number | null = null
+
+/**
+ * 纯 CSS @keyframes 切页进场动画：
+ * 不使用 WAAPI el.animate()（避免 macOS WKWebView 合成层丢帧/白屏），
+ * 也不销毁重建 TiptapEditor，通过切换 dir-* class 触发原生 CSS 动画，播完自动清除。
+ */
+function playNoteSwitchAnimation(dir: 'left' | 'right' | 'up' | 'down') {
+  if (vortexDeleting.value) return
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
+  if (switchAnimRaf !== null) {
+    cancelAnimationFrame(switchAnimRaf)
+    switchAnimRaf = null
+  }
+  switchAnimClass.value = ''
+  switchAnimRaf = requestAnimationFrame(() => {
+    switchAnimRaf = null
+    switchAnimClass.value = `dir-${dir}`
+  })
+}
+
+function handleSwitchAnimationEnd(e: AnimationEvent) {
+  if (e.target === editorContentWrapperRef.value) {
+    switchAnimClass.value = ''
+  }
+}
 
 watch(() => noteStore.filterDirectoryId, (newId, oldId) => {
   if (oldId === undefined || newId === oldId) return
@@ -462,11 +581,10 @@ watch(
       noteStore.navDirection = pendingDirChange
       pendingDirChange = null
     }
-    // 其余导航（上一页/下一页/新建/删除）方向已由 store 的导航函数显式设置，
-    // 模板直接绑定 noteStore.navDirection，无需在此推断（避免 watch 合并/跳过导致方向残留）
+    const switchedNote = Boolean(oldId && newId && newId !== oldId)
 
     // 如果是从源码模式切换笔记，需要先同步保存当前笔记的编辑内容
-    if (isSourceMode.value && oldId && newId !== oldId) {
+    if (isSourceMode.value && switchedNote && oldId) {
       // 确保 textarea 的内容完全同步到 localContent
       if (sourceTextareaRef.value) {
         // 手动同步 textarea 的值到 localContent
@@ -476,7 +594,15 @@ watch(
       noteStore.updateNote(oldId, { content: localContent.value })
       await noteStore.persistNoteNow(oldId)
     }
+    // 切到新笔记前清掉删除动画残留，避免 wrapper 仍停在 opacity:0 / 缩放的 forwards 终态
+    cleanupVortexWrapper()
     localContent.value = currentNote.value?.content || ''
+    if (switchedNote) {
+      playNoteSwitchAnimation(noteStore.navDirection)
+      if (searchVisible.value && searchQuery.value) {
+        nextTick(() => applySearchQuery(searchQuery.value))
+      }
+    }
     // 切换笔记时保持源码模式状态，不强制重置
     // isSourceMode.value = false
   },
@@ -556,46 +682,58 @@ async function handleRetryLoad() {
   }
 }
 
-// 追踪手势状态
-let gestureFired = false
-let lastDeltaX = 0
+const wheelSwipeNavigator = createWheelSwipeNavigator()
+
+function isInsideHorizontalScroller(
+  target: EventTarget | null,
+  boundary: Element | null,
+  deltaX: number
+): boolean {
+  let el = target instanceof HTMLElement ? target : null
+  while (el && el !== boundary) {
+    if (el.scrollWidth > el.clientWidth + 1) {
+      const style = window.getComputedStyle(el)
+      if (style.overflowX === 'auto' || style.overflowX === 'scroll') {
+        const canScrollRight = deltaX > 0 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+        const canScrollLeft = deltaX < 0 && el.scrollLeft > 1
+        if (canScrollRight || canScrollLeft) {
+          return true
+        }
+      }
+    }
+    el = el.parentElement
+  }
+  return false
+}
 
 function handleWheel(e: WheelEvent) {
-  // 只处理水平滑动
-  if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) <= 5) {
+  // 纯垂直滚动不做水平滚动容器检测：避免每个 wheel 事件都读 scrollWidth/clientWidth
+  // 与 getComputedStyle 触发布局计算（长笔记滚动时容易掉帧）
+  if (Math.abs(e.deltaX) < 2) {
+    wheelSwipeNavigator.handleWheel(e.deltaX, e.deltaY)
+    return
+  }
+
+  const editor = e.currentTarget instanceof Element ? e.currentTarget : null
+  if (isInsideHorizontalScroller(e.target, editor, e.deltaX)) {
+    wheelSwipeNavigator.reset()
+    return
+  }
+
+  const { preventDefault, direction } = wheelSwipeNavigator.handleWheel(e.deltaX, e.deltaY)
+  if (!preventDefault) {
     return
   }
 
   e.preventDefault()
   e.stopPropagation()
 
-  // 方向翻转，视为新手势
-  if (lastDeltaX !== 0 && Math.sign(e.deltaX) !== Math.sign(lastDeltaX)) {
-    gestureFired = false
+  if (direction === 'next') {
+    noteStore.navigateNextOrCreate()
+  } else if (direction === 'prev') {
+    noteStore.navigatePrevOrCreate()
   }
-
-  lastDeltaX = e.deltaX
-
-  // 每次手势只触发一次
-  if (!gestureFired) {
-    gestureFired = true
-
-    if (e.deltaX > 0) {
-      noteStore.navigateNextOrCreate()
-    } else {
-      noteStore.navigatePrevOrCreate()
-    }
-  }
-
-  // 用 cancelable 的 setTimeout 检测手势结束（无后续事件则视为结束）
-  clearTimeout(wheelEndTimer)
-  wheelEndTimer = setTimeout(() => {
-    gestureFired = false
-    lastDeltaX = 0
-  }, 30) // 80ms 无新事件，视为手势结束
 }
-
-let wheelEndTimer: ReturnType<typeof setTimeout>
 
 onMounted(() => {
   window.addEventListener('marknote:delete-note', handleVortexDelete)
@@ -605,6 +743,8 @@ onMounted(() => {
   }
 
   // 直接监听背景色变化并设置DOM样式（同时依赖 currentTheme，主题切换后要重算）
+  // 只维护 --note-bg 变量：正文与源码模式都通过 color-mix 叠加 --window-bg-alpha，
+  // 不要直接写 textarea 的 background（否则会绕过透明度设置）
   watchEffect(() => {
     const color = adaptedNoteBg.value
     const wrapper = document.querySelector('.editor-wrapper') as HTMLElement | null
@@ -613,14 +753,6 @@ onMounted(() => {
         wrapper.style.setProperty('--note-bg', color)
       } else {
         wrapper.style.removeProperty('--note-bg')
-      }
-    }
-    const textarea = document.querySelector('.source-textarea') as HTMLElement | null
-    if (textarea) {
-      if (color) {
-        textarea.style.setProperty('background', color, 'important')
-      } else {
-        textarea.style.removeProperty('background')
       }
     }
   })
@@ -639,7 +771,7 @@ onUnmounted(() => {
   if (editor) {
     editor.removeEventListener('wheel', handleWheel as EventListener)
   }
-  clearTimeout(wheelEndTimer)
+  wheelSwipeNavigator.reset()
 })
 
 const editorRef = ref<InstanceType<typeof TiptapEditor> | null>(null)
@@ -910,19 +1042,20 @@ function handleToggleSourceMode() {
 
 <template>
   <div class="editor-container" :style="noteFrameStyle">
-    <!-- navigation hint toast - 显示在工具栏上方 -->
+    <!-- navigation hint toast - 顶部悬浮胶囊轻提示 -->
     <Transition name="hint-fade">
       <div v-if="noteStore.navigationHint.visible" class="navigation-hint">
-        <i class="i-mdi-information"></i>
-        <span>{{ noteStore.navigationHint.message }}</span>
+        <span class="hint-dot" aria-hidden="true"></span>
+        <span class="hint-text">{{ noteStore.navigationHint.message }}</span>
       </div>
     </Transition>
 
     <div class="editor-wrapper">
       <div
+        ref="editorContentWrapperRef"
         class="editor-content-wrapper"
-        :key="currentNote?.id"
-        :class="[`dir-${noteStore.navDirection}`, { 'vortex-deleting': vortexDeleting }]"
+        :class="[switchAnimClass, { 'vortex-deleting': vortexDeleting }]"
+        @animationend="handleSwitchAnimationEnd"
       >
         <!-- 读取失败：不渲染编辑器，避免把空正文当有效内容编辑 / 写回 -->
         <div v-if="isLoadFailed" class="load-error-state" @click.stop>
@@ -946,16 +1079,16 @@ function handleToggleSourceMode() {
           @input="handleSourceInput"
           @keydown="handleSourceKeydown"
           class="source-textarea"
-          :style="adaptedNoteBg ? { background: adaptedNoteBg + ' !important' } : {}"
           :readonly="isLocked"
           :placeholder="$t('editor.sourcePlaceholder')"
         ></textarea>
 
-        <!-- 正常 Markdown 编辑模式 -->
+        <!-- 正常 Markdown 编辑模式（切换笔记时复用同一实例，仅原地替换 EditorState） -->
         <TiptapEditor
           v-else
           ref="editorRef"
-          :key="editorKey"
+          :note-id="currentNote?.id"
+          :reload-token="editorResetKey"
           :initial-content="localContent"
           :font-size="settingStore.settings.fontSize"
           :font-family="settingStore.settings.fontFamily"
@@ -1177,6 +1310,7 @@ function handleToggleSourceMode() {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: clip;
   /* 笔记边框宽度由设置控制，0 时笔记背景铺满整个编辑区 */
   padding: var(--note-border-width, 8px);
   background: transparent;
@@ -1190,7 +1324,7 @@ function handleToggleSourceMode() {
   height: 100%;
   padding: 48px 56px;
   overflow: auto;
-  background: var(--note-bg, transparent) !important;
+  background: color-mix(in srgb, var(--note-bg, var(--color-background)) var(--window-bg-alpha, 100%), transparent) !important;
   color: var(--color-text);
   border: none;
   outline: none;
@@ -1202,6 +1336,7 @@ function handleToggleSourceMode() {
   word-wrap: break-word;
   box-sizing: border-box;
   border-radius: var(--note-radius, 8px);
+  box-shadow: var(--note-frame-ring, none);
   -webkit-appearance: none;
   -moz-appearance: none;
   appearance: none;
@@ -1213,7 +1348,7 @@ function handleToggleSourceMode() {
 
 .source-textarea:read-only {
   cursor: not-allowed;
-  background: var(--color-surface);
+  background: var(--color-surface) !important;
 }
 
 /* 反向链接面板：钉在内容下方，展开时自己滚动，不挤压正文 */
@@ -1324,13 +1459,15 @@ function handleToggleSourceMode() {
 
 .editor-content-wrapper {
   position: relative;
+  z-index: 2;
   flex: 1;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* key 变化时 DOM 重建，CSS animation 自动触发 */
-  animation-duration: 420ms;
-  animation-timing-function: var(--ease-out);
+  /* 仅在切换笔记附带 dir-* class 时触发原生 CSS 动画，播完即卸载 class，不残留合成层 */
+  animation-duration: 320ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: center center;
 }
 
 /* 从右侧进入（下一条笔记） */
@@ -1338,30 +1475,36 @@ function handleToggleSourceMode() {
   animation-name: note-slide-in-right;
 }
 
-/* 从左侧进入（上一条） */
+/* 从左侧进入（上一条笔记） */
 .editor-content-wrapper.dir-left {
   animation-name: note-slide-in-left;
 }
 
 @keyframes note-slide-in-right {
-  from {
-    transform: translateX(100%);
+  0% {
     opacity: 0;
+    transform: translate3d(38%, 0, 0) scale(0.94);
   }
-  to {
-    transform: translateX(0);
+  20% {
+    opacity: 0.85;
+  }
+  100% {
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes note-slide-in-left {
-  from {
-    transform: translateX(-100%);
+  0% {
     opacity: 0;
+    transform: translate3d(-38%, 0, 0) scale(0.94);
   }
-  to {
-    transform: translateX(0);
+  20% {
+    opacity: 0.85;
+  }
+  100% {
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -1376,24 +1519,36 @@ function handleToggleSourceMode() {
 }
 
 @keyframes note-slide-in-down {
-  from {
-    transform: translateY(100%);
+  0% {
     opacity: 0;
+    transform: translate3d(0, 30%, 0) scale(0.94);
   }
-  to {
-    transform: translateY(0);
+  20% {
+    opacity: 0.85;
+  }
+  100% {
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes note-slide-in-up {
-  from {
-    transform: translateY(-100%);
+  0% {
     opacity: 0;
+    transform: translate3d(0, -30%, 0) scale(0.94);
   }
-  to {
-    transform: translateY(0);
+  20% {
+    opacity: 0.85;
+  }
+  100% {
     opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .editor-content-wrapper {
+    animation: none !important;
   }
 }
 
@@ -1961,47 +2116,75 @@ function handleToggleSourceMode() {
 
 .navigation-hint {
   position: absolute;
-  top: 60px;
+  top: 54px;
   left: 50%;
   transform: translateX(-50%);
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  background-color: var(--color-surface);
-  border-radius: var(--radius-md);
+  max-width: min(380px, calc(100% - 40px));
+  padding: 6px 14px 6px 11px;
+  background: color-mix(in srgb, var(--color-popup-bg) 86%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-text) 9%, transparent);
+  border-radius: 999px;
   color: var(--color-text);
-  box-shadow: var(--shadow-md);
-  font-size: 14px;
+  box-shadow:
+    0 10px 28px -8px rgba(15, 23, 42, 0.16),
+    0 2px 8px -2px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
   pointer-events: none;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  z-index: 10;
-}
-
-.navigation-hint i {
-  font-size: 18px;
-  color: var(--color-primary);
-}
-
-.navigation-hint {
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   user-select: none;
   -webkit-user-select: none;
+  z-index: 20;
 }
 
-.hint-fade-enter-active,
+.hint-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--color-primary);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color-primary) 18%, transparent),
+    0 0 8px color-mix(in srgb, var(--color-primary) 55%, transparent);
+}
+
+.hint-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hint-fade-enter-active {
+  transition:
+    opacity 240ms var(--ease-out),
+    filter 240ms var(--ease-out),
+    transform 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
 .hint-fade-leave-active {
-  transition: opacity 0.3s ease, transform 0.3s ease;
+  transition:
+    opacity 180ms ease,
+    filter 180ms ease,
+    transform 200ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .hint-fade-enter-from {
   opacity: 0;
-  transform: translateX(-50%) translateY(-10px);
+  filter: blur(4px);
+  transform: translateX(-50%) translateY(-14px) scale(0.86);
 }
 
 .hint-fade-leave-to {
   opacity: 0;
-  transform: translateX(-50%) translateY(-10px);
+  filter: blur(3px);
+  transform: translateX(-50%) translateY(-8px) scale(0.94);
 }
 
 /* 删除动画：正文散成粒子飘向左下角的画布层 */

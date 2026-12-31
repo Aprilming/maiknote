@@ -79,8 +79,31 @@ readPrefsFromStorage()
 const notes = ref<EdgeNotePayload[]>([])
 
 const expanded = ref(false)
+const viewportCollapsed = ref(true)
 const flash = ref<{ id: string; label: string } | null>(null)
 let flashTimer: ReturnType<typeof setTimeout> | null = null
+
+function isViewportCollapsed(): boolean {
+  const thickness =
+    side.value === 'left' || side.value === 'right' ? window.innerWidth : window.innerHeight
+  // 展开面板最小 120px，折叠条最大 24px；小于 60px 说明原生窗口处于折叠态
+  return thickness < 60
+}
+
+function syncViewportState() {
+  const wasCollapsed = viewportCollapsed.value
+  const nowCollapsed = isViewportCollapsed()
+  viewportCollapsed.value = nowCollapsed
+  // 原生窗口已经缩回折叠宽度时，强制把前端展开态一并归位，避免 8px 窗口里残留展开态面板底色
+  if (!wasCollapsed && nowCollapsed) {
+    if (collapseTimer) {
+      clearTimeout(collapseTimer)
+      collapseTimer = null
+    }
+    expanded.value = false
+    currentWidth = stripWidth.value
+  }
+}
 
 let currentWidth = stripWidth.value
 let animFrame = 0
@@ -116,7 +139,23 @@ function expand() {
 }
 
 function collapse(delay = 240) {
-  if (collapseTimer) clearTimeout(collapseTimer)
+  if (!expanded.value) return
+  if (delay <= 0) {
+    if (collapseTimer) {
+      clearTimeout(collapseTimer)
+      collapseTimer = null
+    }
+    expanded.value = false
+    if (!hoverShow.value) {
+      currentWidth = stripWidth.value
+      void invoke('collapse_edge_panel').catch(() => {})
+      return
+    }
+    animateTo(stripWidth.value)
+    return
+  }
+  // 已在倒计时收起时不再重置定时器，避免心跳重复刷新导致后台节流下永远收不起来
+  if (collapseTimer) return
   collapseTimer = setTimeout(() => {
     collapseTimer = null
     if (!expanded.value) return
@@ -514,10 +553,10 @@ onMounted(async () => {
       },
     ),
   )
-  // 快捷键解除钉住时，如果关闭了鼠标移入显示，同步把前端展开态复位（避免 autoHide 关闭时残留 expanded=true）
+  // 快捷键解除钉住或后端主动收起时，无论是否开启 hoverShow / autoHide，都同步复位前端展开态
   unlisteners.push(
     await listen<boolean>('maiknote:edge-pinned', event => {
-      if (!event.payload && !hoverShow.value) {
+      if (!event.payload) {
         if (collapseTimer) {
           clearTimeout(collapseTimer)
           collapseTimer = null
@@ -534,13 +573,17 @@ onMounted(async () => {
         // 刚点了隐藏按钮时，鼠标往往还贴在最右侧，这里短暂忽略展开信号，避免「收起又弹开」
         if (Date.now() >= suppressExpandUntil) expand()
       } else if (autoHideEnabled()) {
-        collapse()
+        // 后端在检测到移开时已同步收紧窗口宽度，前端必须立即切回折叠态，避免细条窗口里露出面板底色
+        collapse(0)
       }
     }),
   )
   // 组件重挂载（含热更新）后把窗口宽度归位到折叠态，避免残留展开宽度
   currentWidth = stripWidth.value
+  viewportCollapsed.value = isViewportCollapsed()
   if (hoverShow.value) void applyWidth(stripWidth.value)
+  // 监听窗口尺寸变化，兜底保持前端展开态与原生窗口宽度一致
+  window.addEventListener('resize', syncViewportState)
   // 菜单点外面 / Esc 关闭
   window.addEventListener('mouseup', copySelectionOnSelect)
   window.addEventListener('mousedown', onDocumentPointerDown, true)
@@ -557,6 +600,7 @@ onUnmounted(() => {
   if (flashTimer) clearTimeout(flashTimer)
   unlisteners.forEach(fn => fn())
   unlisteners.length = 0
+  window.removeEventListener('resize', syncViewportState)
   window.removeEventListener('mouseup', copySelectionOnSelect)
   window.removeEventListener('mousedown', onDocumentPointerDown, true)
   window.removeEventListener('keydown', onDocumentKeydown)
@@ -567,7 +611,10 @@ onUnmounted(() => {
 <template>
   <div
     class="edge-root"
-    :class="[`side-${side}`, { 'is-expanded': expanded }]"
+    :class="[
+      `side-${side}`,
+      { 'is-expanded': expanded && !viewportCollapsed, 'is-collapsed-viewport': viewportCollapsed },
+    ]"
     :style="{
       '--edge-trigger': stripWidth + 'px',
       '--edge-panel': panelWidth + 'px',
@@ -815,9 +862,15 @@ onUnmounted(() => {
   padding: 6px 8px 8px;
   box-sizing: border-box;
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   transition: opacity 0.16s ease, transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1);
   background: var(--color-surface, rgba(235, 238, 242, 0.86));
   backdrop-filter: blur(24px);
+}
+
+.is-collapsed-viewport .edge-panel {
+  transition: none;
 }
 
 .side-right .edge-panel {
@@ -866,6 +919,8 @@ onUnmounted(() => {
 
 .edge-root.is-expanded .edge-panel {
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
   transform: none;
 }
 

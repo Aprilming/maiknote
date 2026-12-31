@@ -224,12 +224,14 @@ watchEffect(() => {
 })
 
 // 当 windowAlpha = 1.0 时，内容容器使用不透明背景，防止任何透明区域露出毛玻璃
-// 编辑器视图的底色跟随当前笔记底色（--note-panel），侧栏/底栏外的留白也跟着同色；
-// 设置、搜索页仍用常规背景
+// 当 windowAlpha < 1.0 时，外层透明不叠加底色，让 macOS 原生 NSVisualEffectView 磨玻璃直接透出
 const contentStyle = computed(() => {
-  if (settingStore.settings.windowAlpha < 1.0) return { background: 'transparent' }
+  if (settingStore.settings.windowAlpha < 1.0) {
+    return { background: 'transparent' }
+  }
+  const useNotePanel = currentView.value === 'editor' && settingStore.settings.noteBorderWidth === 0
   return {
-    background: currentView.value === 'editor' ? 'var(--note-panel)' : 'var(--color-background)',
+    background: useNotePanel ? 'var(--note-panel)' : 'var(--color-background)',
   }
 })
 
@@ -253,17 +255,23 @@ function closeSearchPage() {
 let unlistenFocus: (() => void) | null = null
 let themeObserver: MutationObserver | null = null
 
-// 根据 windowAlpha 同步 --color-surface 的透明度
-// 当 windowAlpha = 1.0 时，surface 应为完全不透明（用户期望不透明）
-// 当 windowAlpha < 1.0 时，surface 保持半透明以显示毛玻璃效果
+// 根据 windowAlpha 同步背景层透明度与 --color-surface
+// 调低时大幅降低背景层不透明度（12% ~ 90%）以充分展现原生磨玻璃质感，同时文字仍保持 86% ~ 100% 清晰
 function updateSurfaceColor() {
-  const alpha = settingStore.settings.windowAlpha
+  const alpha = Math.min(1, Math.max(0.6, settingStore.settings.windowAlpha))
   const root = document.documentElement
   if (alpha >= 1.0) {
     const isDark = root.getAttribute('data-theme') === 'dark'
     root.style.setProperty('--color-surface', isDark ? '#1e1e1e' : '#ebeef2')
+    root.style.setProperty('--window-bg-alpha', '100%')
+    root.style.setProperty('--side-panel-alpha', '100%')
   } else {
+    const ratio = (alpha - 0.6) / 0.4
+    const bgPct = Math.round(12 + ratio * 78)
+    const sidePct = Math.round(24 + ratio * 68)
     root.style.setProperty('--color-surface', '')
+    root.style.setProperty('--window-bg-alpha', `${bgPct}%`)
+    root.style.setProperty('--side-panel-alpha', `${sidePct}%`)
   }
 }
 
@@ -412,13 +420,16 @@ onUnmounted(() => {
       <SearchPage v-if="currentView === 'search'" @close="closeSearchPage" />
       <Settings v-else-if="currentView === 'settings'" @back="closeSettings" />
       <div v-else class="editor-view">
-        <FileTree
-          v-show="sidebarVisible"
-          :width="sidebarWidth"
-          @collapse="toggleSidebar"
-          @resize="handleSidebarResize"
-          @open-settings="openSettings"
-        />
+        <Transition name="sidebar-slide">
+          <FileTree
+            v-show="sidebarVisible"
+            :visible="sidebarVisible"
+            :width="sidebarWidth"
+            @collapse="toggleSidebar"
+            @resize="handleSidebarResize"
+            @open-settings="openSettings"
+          />
+        </Transition>
         <!-- 侧栏开关：贴在编辑器左下角、字数统计的上方（原来展开按钮的位置） -->
         <div class="editor-main">
           <Editor />
@@ -585,6 +596,53 @@ onUnmounted(() => {
   min-height: 0;
 }
 
+/* 目录侧栏出现 / 消失动画：3D 折翼弹入 + 景深聚焦，编辑器同步平滑让位 */
+.sidebar-slide-enter-active {
+  transition:
+    margin-left 400ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 280ms var(--ease-out),
+    filter 340ms var(--ease-out),
+    transform 420ms cubic-bezier(0.34, 1.32, 0.64, 1) !important;
+  transform-origin: left center;
+  pointer-events: none;
+}
+
+.sidebar-slide-leave-active {
+  transition:
+    margin-left 280ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 210ms ease,
+    filter 220ms ease,
+    transform 280ms cubic-bezier(0.4, 0, 0.2, 1) !important;
+  transform-origin: left center;
+  pointer-events: none;
+}
+
+.sidebar-slide-enter-from {
+  margin-left: calc(-1 * var(--sidebar-w, 226px)) !important;
+  opacity: 0;
+  filter: blur(8px);
+  transform: perspective(900px) translateX(-34px) rotateY(-18deg) scale(0.9);
+}
+
+.sidebar-slide-enter-to {
+  opacity: 1;
+  filter: blur(0);
+  transform: perspective(900px) translateX(0) rotateY(0deg) scale(1);
+}
+
+.sidebar-slide-leave-from {
+  opacity: 1;
+  filter: blur(0);
+  transform: perspective(900px) translateX(0) rotateY(0deg) scale(1);
+}
+
+.sidebar-slide-leave-to {
+  margin-left: calc(-1 * var(--sidebar-w, 226px)) !important;
+  opacity: 0;
+  filter: blur(6px);
+  transform: perspective(900px) translateX(-26px) rotateY(-12deg) scale(0.92);
+}
+
 /* 文件树收起后：展开按钮浮在编辑器左下角、字数统计胶囊的正上方 */
 .sidebar-open-btn {
   position: absolute;
@@ -605,16 +663,27 @@ onUnmounted(() => {
   opacity: 0.6;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  transition: opacity var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out);
+  transition:
+    opacity var(--duration-fast) var(--ease-out),
+    background-color var(--duration-fast) var(--ease-out),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow var(--duration-fast) var(--ease-out);
 }
 
 .sidebar-open-btn i {
   font-size: 15px;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .sidebar-open-btn:hover {
   opacity: 1;
   background-color: var(--color-popup-bg);
+  transform: scale(1.1);
+  box-shadow: var(--shadow-sm);
+}
+
+.sidebar-open-btn:active {
+  transform: scale(0.92);
 }
 
 .update-toast {

@@ -548,6 +548,8 @@ const searchItems = computed(() => {
     { id: 'pathClickAction', category: 'sidebar', labelKey: 'settings.pathClickAction', descKey: 'settings.pathClickActionDesc' },
     { id: 'fileTreeFontSize', category: 'sidebar', labelKey: 'settings.fileTreeFontSize', descKey: 'settings.fileTreeFontSizeDesc' },
     { id: 'sidebarFollowNoteColor', category: 'sidebar', labelKey: 'settings.sidebarFollowNoteColor', descKey: 'settings.sidebarFollowNoteColorDesc' },
+    { id: 'sidebarLiquidGlass', category: 'sidebar', labelKey: 'settings.sidebarLiquidGlass', descKey: 'settings.sidebarLiquidGlassDesc' },
+    { id: 'sidebarLiquidGlassIntensity', category: 'sidebar', labelKey: 'settings.sidebarLiquidGlassIntensity', descKey: 'settings.sidebarLiquidGlassIntensityDesc' },
     { id: 'sidebarColorLight', category: 'sidebar', labelKey: 'settings.sidebarColorLight', descKey: 'settings.sidebarColorLightDesc' },
     { id: 'sidebarColorDark', category: 'sidebar', labelKey: 'settings.sidebarColorDark', descKey: 'settings.sidebarColorDarkDesc' },
     { id: 'edgeEnabled', category: 'sidebar', labelKey: 'settings.edgePanelEnable', descKey: 'settings.edgeEnabledDesc' },
@@ -1975,6 +1977,54 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     >
                       <span class="switch-knob"></span>
                     </button>
+                  </div>
+
+                  <div class="row" data-setting-id="sidebarLiquidGlass">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.sidebarLiquidGlass') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.sidebarLiquidGlassDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <button
+                      class="switch"
+                      :class="{ on: settingStore.settings.sidebarLiquidGlass }"
+                      type="button"
+                      role="switch"
+                      :aria-checked="settingStore.settings.sidebarLiquidGlass"
+                      @click="settingStore.updateSettings('sidebarLiquidGlass', !settingStore.settings.sidebarLiquidGlass)"
+                    >
+                      <span class="switch-knob"></span>
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="settingStore.settings.sidebarLiquidGlass"
+                    class="row"
+                    data-setting-id="sidebarLiquidGlassIntensity"
+                  >
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.sidebarLiquidGlassIntensity') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.sidebarLiquidGlassIntensityDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <div class="slider-wrap">
+                      <input
+                        class="slider"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        :value="settingStore.settings.sidebarLiquidGlassIntensity"
+                        @input="settingStore.updateSettings('sidebarLiquidGlassIntensity', Number(($event.target as HTMLInputElement).value))"
+                      />
+                      <span class="slider-val">{{ settingStore.settings.sidebarLiquidGlassIntensity }}%</span>
+                    </div>
                   </div>
 
                   <div class="row" data-setting-id="sidebarColorLight">

@@ -8,6 +8,7 @@ import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useNoteStore, onNoteSaved } from '@/stores/noteStore'
 import { useAssistantsStore } from '@/stores/assistantsStore'
+import { useSettingStore } from '@/stores/settingStore'
 import { directoryRelPath, fileNameForTitle } from '@/utils/notePath'
 
 interface EngineStatus {
@@ -85,7 +86,16 @@ async function reconcileInner(ws: Workspace, report: WebdavSyncReport): Promise<
   const wsStore = useWorkspaceStore()
   if (ws.kind === 'icloud' && report.metaChanged) {
     // AI 助手配置存在默认空间的 assistants.json 里，拉取更新后顺手刷新内存状态
-    void useAssistantsStore().loadAssistants()
+    void useAssistantsStore().loadAssistants(true).then(() => {
+      const assistants = useAssistantsStore()
+      if (!assistants.aiConfigExists) return
+      const settingStore = useSettingStore()
+      settingStore.settings.aiUrl = assistants.aiUrl
+      settingStore.settings.aiKey = assistants.aiKey
+      settingStore.settings.aiModel = assistants.aiModel
+      settingStore.settings.baiduSearchKey = assistants.baiduSearchKey
+      settingStore.saveSettings()
+    })
   }
   if (wsStore.currentId !== ws.id) return
   const noteStore = useNoteStore()
