@@ -22,6 +22,7 @@ import { syncAppIcon, appIconReport, appIconError } from '@/composables/useAppIc
 import { useTheme } from '@/composables/useTheme'
 import { noteColorOptionsFor } from '@/utils/noteColors'
 import { SIDEBAR_LIGHT_PRESETS, SIDEBAR_DARK_PRESETS, isCustomSidebarColor } from '@/utils/sidebarColors'
+import { fetchAiModels, testAiConnection } from '@/composables/useAiStream'
 
 // 安全获取 Tauri 窗口
 const isTauri = typeof window !== 'undefined' && ('__TAURI__' in window || '__TAURI_INTERNALS__' in window)
@@ -550,7 +551,9 @@ const searchItems = computed(() => {
     { id: 'fileTreePinnedSection', category: 'sidebar', labelKey: 'settings.fileTreePinnedSection', descKey: 'settings.fileTreePinnedSectionDesc' },
     { id: 'pathClickAction', category: 'sidebar', labelKey: 'settings.pathClickAction', descKey: 'settings.pathClickActionDesc' },
     { id: 'fileTreeFontSize', category: 'sidebar', labelKey: 'settings.fileTreeFontSize', descKey: 'settings.fileTreeFontSizeDesc' },
-    { id: 'sidebarFollowNoteColor', category: 'sidebar', labelKey: 'settings.sidebarFollowNoteColor', descKey: 'settings.sidebarFollowNoteColorDesc' },
+    ...(settingStore.settings.appLiquidGlass
+      ? []
+      : [{ id: 'sidebarFollowNoteColor', category: 'sidebar' as CategoryKey, labelKey: 'settings.sidebarFollowNoteColor', descKey: 'settings.sidebarFollowNoteColorDesc' }]),
     { id: 'sidebarLiquidGlass', category: 'sidebar', labelKey: 'settings.sidebarLiquidGlass', descKey: 'settings.sidebarLiquidGlassDesc' },
     { id: 'sidebarLiquidGlassIntensity', category: 'sidebar', labelKey: 'settings.sidebarLiquidGlassIntensity', descKey: 'settings.sidebarLiquidGlassIntensityDesc' },
     { id: 'sidebarColorLight', category: 'sidebar', labelKey: 'settings.sidebarColorLight', descKey: 'settings.sidebarColorLightDesc' },
@@ -568,6 +571,7 @@ const searchItems = computed(() => {
     { id: 'aiUrl', category: 'ai', labelKey: 'settings.aiUrl' },
     { id: 'aiKey', category: 'ai', labelKey: 'settings.aiKey' },
     { id: 'aiModel', category: 'ai', labelKey: 'settings.aiModel' },
+    { id: 'aiTest', category: 'ai', labelKey: 'settings.aiTestTitle' },
     { id: 'aiBaiduKey', category: 'ai', labelKey: 'settings.aiBaiduKey', descKey: 'settings.aiBaiduKeyDesc' },
     { id: 'aiMyAssistants', category: 'ai', labelKey: 'settings.aiMyAssistants', descKey: 'settings.assistantOrderHint' },
     { id: 'fdaTitle', category: 'ai', labelKey: 'settings.fdaTitle', descKey: 'settings.fdaDesc' },
@@ -934,6 +938,97 @@ async function handleToggleSearch(assistant: Assistant) {
 function openBaiduKeyPage() {
   openUrl('https://www.mcpworld.com/zh/detail/cKWidcA4kbFuEMzK9HrbP6')
 }
+
+// ==================== 模型列表获取 & AI 连接测试 ====================
+const aiModels = ref<string[]>([])
+const aiModelsLoading = ref(false)
+const aiModelsOpen = ref(false)
+const aiModelsError = ref('')
+
+const aiTesting = ref(false)
+const aiTestResult = ref<{ ok: boolean; message: string } | null>(null)
+
+const filteredAiModels = computed(() => {
+  const kw = settingStore.settings.aiModel.trim().toLowerCase()
+  if (!kw || aiModels.value.includes(settingStore.settings.aiModel.trim())) {
+    return aiModels.value
+  }
+  return aiModels.value.filter(m => m.toLowerCase().includes(kw))
+})
+
+function handleAiModelInput(e: Event) {
+  const value = (e.target as HTMLInputElement).value
+  settingStore.updateSettings('aiModel', value)
+  aiTestResult.value = null
+  if (aiModels.value.length > 0) {
+    aiModelsOpen.value = true
+  }
+}
+
+function selectAiModel(model: string) {
+  settingStore.updateSettings('aiModel', model)
+  aiModelsOpen.value = false
+  aiTestResult.value = null
+}
+
+async function handleFetchAiModels() {
+  const url = settingStore.settings.aiUrl.trim()
+  if (!url) {
+    aiModelsError.value = t('settings.aiNeedUrl')
+    aiModelsOpen.value = false
+    return
+  }
+
+  aiModelsLoading.value = true
+  aiModelsError.value = ''
+  try {
+    const list = await fetchAiModels(url, settingStore.settings.aiKey)
+    aiModels.value = list
+    aiModelsOpen.value = true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    aiModelsError.value = t('settings.aiModelsFetchFailed', { error: msg })
+    aiModelsOpen.value = false
+  } finally {
+    aiModelsLoading.value = false
+  }
+}
+
+async function handleTestAiConnection() {
+  const url = settingStore.settings.aiUrl.trim()
+  const apiKey = settingStore.settings.aiKey.trim()
+  const model = settingStore.settings.aiModel.trim()
+  if (!url || !apiKey || !model) {
+    aiTestResult.value = { ok: false, message: t('settings.aiNeedConfig') }
+    return
+  }
+
+  aiTesting.value = true
+  aiTestResult.value = null
+  try {
+    const { latencyMs } = await testAiConnection({ url, apiKey, model })
+    aiTestResult.value = {
+      ok: true,
+      message: t('settings.aiTestSuccess', { ms: latencyMs }),
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    aiTestResult.value = {
+      ok: false,
+      message: t('settings.aiTestFailed', { error: msg }),
+    }
+  } finally {
+    aiTesting.value = false
+  }
+}
+
+watch(
+  () => [settingStore.settings.aiUrl, settingStore.settings.aiKey],
+  () => {
+    aiTestResult.value = null
+    aiModelsError.value = ''
+  },
+)
 
 /** 打开内置使用教程：面板挂在 App.vue 上，这里只派发事件 */
 function openUserGuide() {
@@ -2010,7 +2105,11 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     </div>
                   </div>
 
-                  <div class="row" data-setting-id="sidebarFollowNoteColor">
+                  <div
+                    v-if="!settingStore.settings.appLiquidGlass"
+                    class="row"
+                    data-setting-id="sidebarFollowNoteColor"
+                  >
                     <div class="row-left">
                       <span class="row-title">{{ $t('settings.sidebarFollowNoteColor') }}</span>
                       <span
@@ -2437,18 +2536,82 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     />
                   </div>
 
-                  <div class="row" data-setting-id="aiModel">
-                    <div class="row-left">
-                      <span class="row-title">{{ $t('settings.aiModel') }}</span>
+                  <div class="row row-col ai-model-row" data-setting-id="aiModel">
+                    <div class="ai-model-top">
+                      <div class="row-left">
+                        <span class="row-title">{{ $t('settings.aiModel') }}</span>
+                        <span v-if="aiModels.length > 0 && !aiModelsError" class="ai-inline-hint">
+                          {{ $t('settings.aiModelsCount', { count: aiModels.length }) }}
+                        </span>
+                      </div>
+                      <div class="row-actions">
+                        <input
+                          type="text"
+                          class="input compact"
+                          :value="settingStore.settings.aiModel"
+                          placeholder="deepseek-v4-flash"
+                          spellcheck="false"
+                          @focus="aiModels.length > 0 && (aiModelsOpen = true)"
+                          @input="handleAiModelInput"
+                          @keydown.enter="aiModelsOpen = false"
+                          @keydown.escape="aiModelsOpen = false"
+                        />
+                        <button
+                          class="btn"
+                          type="button"
+                          :disabled="aiModelsLoading"
+                          @click="handleFetchAiModels"
+                        >
+                          <i :class="aiModelsLoading ? 'i-mdi-loading ai-spin' : 'i-mdi-refresh'"></i>
+                          <span>{{ aiModelsLoading ? $t('settings.aiFetchingModels') : $t('settings.aiFetchModels') }}</span>
+                        </button>
+                      </div>
                     </div>
-                    <input
-                      type="text"
-                      class="input compact"
-                      :value="settingStore.settings.aiModel"
-                      placeholder="deepseek-v4-flash"
-                      spellcheck="false"
-                      @change="settingStore.updateSettings('aiModel', ($event.target as HTMLInputElement).value)"
-                    />
+
+                    <div v-if="aiModelsError" class="ai-feedback is-error">
+                      <i class="i-mdi-alert-circle-outline"></i>
+                      <span>{{ aiModelsError }}</span>
+                    </div>
+
+                    <div v-if="aiModelsOpen && aiModels.length > 0" class="ai-model-picker">
+                      <div v-if="filteredAiModels.length === 0" class="ai-model-empty">
+                        {{ $t('settings.aiModelsNoMatch') }}
+                      </div>
+                      <button
+                        v-for="modelId in filteredAiModels"
+                        :key="modelId"
+                        type="button"
+                        class="ai-model-option"
+                        :class="{ 'is-selected': settingStore.settings.aiModel === modelId }"
+                        @click="selectAiModel(modelId)"
+                      >
+                        <span class="ai-model-option-name">{{ modelId }}</span>
+                        <i v-if="settingStore.settings.aiModel === modelId" class="i-mdi-check"></i>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="row" data-setting-id="aiTest">
+                    <div class="row-left ai-test-left">
+                      <span class="row-title">{{ $t('settings.aiTestTitle') }}</span>
+                      <span
+                        v-if="aiTestResult"
+                        class="ai-test-status"
+                        :class="aiTestResult.ok ? 'is-ok' : 'is-error'"
+                      >
+                        <i :class="aiTestResult.ok ? 'i-mdi-check-circle-outline' : 'i-mdi-alert-circle-outline'"></i>
+                        <span>{{ aiTestResult.message }}</span>
+                      </span>
+                    </div>
+                    <button
+                      class="btn"
+                      type="button"
+                      :disabled="aiTesting"
+                      @click="handleTestAiConnection"
+                    >
+                      <i :class="aiTesting ? 'i-mdi-loading ai-spin' : 'i-mdi-connection'"></i>
+                      <span>{{ aiTesting ? $t('settings.aiTesting') : $t('settings.aiTestBtn') }}</span>
+                    </button>
                   </div>
 
                   <div class="row" data-setting-id="aiBaiduKey">
@@ -2990,7 +3153,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
   position: relative;
   width: 100%;
   height: 100%;
-  border-radius: 12px;
+  border-radius: 16px;
   overflow: hidden;
   outline: none;
   color: var(--st-text);
@@ -4890,7 +5053,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
    全应用 Liquid Glass 下的设置页皮肤
    底壳完全透明露出整窗原生 vibrancy + 棱镜壳层，左侧栏与设置卡片转为高通透晶莹玻璃
    ================================================================ */
-:global([data-liquid-glass='true']) .settings-page {
+:global(html[data-liquid-glass='true'] .settings-page) {
   --st-bg: transparent;
   --st-sidebar: linear-gradient(
     170deg,
@@ -4910,7 +5073,7 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
   background: transparent;
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .settings-page {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .settings-page.is-dark) {
   --st-bg: transparent;
   --st-sidebar: linear-gradient(
     172deg,
@@ -4930,22 +5093,148 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
   background: transparent;
 }
 
-:global([data-liquid-glass='true']) .settings-sidebar {
+:global(html[data-liquid-glass='true'] .settings-sidebar) {
   backdrop-filter: blur(var(--app-glass-blur, 26px)) saturate(var(--app-glass-sat, 195%));
   -webkit-backdrop-filter: blur(var(--app-glass-blur, 26px)) saturate(var(--app-glass-sat, 195%));
   box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.45);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .settings-sidebar {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .settings-sidebar) {
   box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.08);
 }
 
-:global([data-liquid-glass='true']) .card {
+:global(html[data-liquid-glass='true'] .settings-page .card) {
   backdrop-filter: blur(18px) saturate(185%);
   -webkit-backdrop-filter: blur(18px) saturate(185%);
 }
 
-:global([data-liquid-glass='true']) .settings-content {
+:global(html[data-liquid-glass='true'] .settings-content) {
   background: transparent;
+}
+
+/* ---- AI 模型选择与连接测试 ---- */
+.ai-model-row {
+  gap: 8px;
+}
+
+.ai-model-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+}
+
+.ai-inline-hint {
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  opacity: 0.85;
+}
+
+.ai-feedback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ai-feedback.is-error {
+  color: #ef4444;
+}
+
+.ai-model-picker {
+  width: 100%;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--st-line);
+  background: var(--st-sunken);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+}
+
+.ai-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: 12.5px;
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out);
+}
+
+.ai-model-option:hover {
+  background: var(--st-hover);
+}
+
+.ai-model-option.is-selected {
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  color: var(--color-primary);
+  font-weight: 500;
+}
+
+.ai-model-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-model-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+}
+
+.ai-test-left {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-test-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.ai-test-status.is-ok {
+  color: #16a34a;
+}
+
+:global([data-theme='dark'] .ai-test-status.is-ok) {
+  color: #4ade80;
+}
+
+.ai-test-status.is-error {
+  color: #ef4444;
+}
+
+.ai-spin {
+  display: inline-block;
+  animation: ai-spin 0.9s linear infinite;
+}
+
+@keyframes ai-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>

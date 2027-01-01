@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
 import { open, save } from '@tauri-apps/plugin-dialog'
@@ -90,8 +90,6 @@ function showTitleBar() {
 function hideTitleBar() {
   if (dragState) return
   if (renaming.value) return
-  if (isPinned.value) return
-  if (settingStore.settings.titleBarBehavior === 'always-show') return
   isVisible.value = false
 }
 
@@ -182,7 +180,12 @@ async function exportMarkdown() {
 const emit = defineEmits<{
   (e: 'openSettings'): void
   (e: 'openSearch'): void
+  (e: 'visibleChange', visible: boolean): void
 }>()
+
+watch(titleBarVisible, (visible) => {
+  emit('visibleChange', visible)
+}, { immediate: true })
 
 function openSettings() {
   emit('openSettings')
@@ -363,13 +366,13 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* 悬停触发区域 - 整个上侧 */
+/* 悬停触发区域 - 整个上侧；高度控制在 10px，既与下方 margin-top:8px 的标题栏重叠防断触，又避免覆盖侧栏顶部的空间切换按钮 */
 .title-bar-trigger {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
-  height: 20px;
+  height: 10px;
   z-index: 100;
 }
 
@@ -581,13 +584,13 @@ onUnmounted(() => {
 }
 
 /* 全应用液体玻璃：悬浮标题栏升级为曲面高光 + 棱镜描边玻璃条 */
-:global([data-liquid-glass='true']) .title-bar {
+:global(html[data-liquid-glass='true'] .title-bar) {
   position: relative;
   background: linear-gradient(
     168deg,
-    rgba(255, 255, 255, 0.72) 0%,
-    rgba(235, 244, 255, 0.48) 55%,
-    rgba(226, 236, 255, 0.52) 100%
+    rgba(255, 255, 255, 0.68) 0%,
+    rgba(235, 244, 255, 0.44) 55%,
+    rgba(226, 236, 255, 0.48) 100%
   );
   border-color: rgba(110, 145, 200, 0.3);
   backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 204%)) brightness(1.03);
@@ -599,7 +602,7 @@ onUnmounted(() => {
     inset 0 -1px 0 rgba(100, 130, 180, 0.16);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .title-bar {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .title-bar) {
   background: linear-gradient(
     172deg,
     rgba(44, 48, 60, 0.68) 0%,
@@ -613,22 +616,22 @@ onUnmounted(() => {
     inset 0 -1px 0 rgba(0, 0, 0, 0.42);
 }
 
-:global([data-liquid-glass='true']) .title-bar .action-btn:hover {
+:global(html[data-liquid-glass='true'] .title-bar .action-btn:hover) {
   background: rgba(255, 255, 255, 0.56);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .title-bar .action-btn:hover {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .title-bar .action-btn:hover) {
   background: rgba(255, 255, 255, 0.12);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
-:global([data-liquid-glass='true']) .title-bar .search-input {
+:global(html[data-liquid-glass='true'] .title-bar .search-input) {
   background: rgba(255, 255, 255, 0.55);
   border-color: rgba(110, 145, 200, 0.28);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .title-bar .search-input {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .title-bar .search-input) {
   background: rgba(255, 255, 255, 0.08);
   border-color: rgba(255, 255, 255, 0.15);
 }

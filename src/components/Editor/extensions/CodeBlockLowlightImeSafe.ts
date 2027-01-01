@@ -13,7 +13,7 @@ interface CodeBlockLowlightImeSafeOptions extends CodeBlockOptions {
 }
 
 function imeDebugEnabled() {
-  return typeof window !== 'undefined' && (window as any).__maiknoteImeDebug !== false
+  return typeof window !== 'undefined' && (window as any).__maiknoteImeDebug === true
 }
 
 function imeDebug(phase: string, payload: Record<string, unknown> = {}) {
@@ -121,17 +121,21 @@ function getActiveCodeBlockRange(doc: ProsemirrorNode, name: string, pos: number
     .find((range) => pos >= range.from && pos <= range.to)
 }
 
+const PLAIN_TEXT_LANGUAGES = new Set(['plaintext', 'text', 'txt', 'plain', 'none', 'nohighlight'])
+
 function getDecorations({
   doc,
   name,
   lowlight,
   defaultLanguage,
+  knownLanguages,
   skipRange,
 }: {
   doc: ProsemirrorNode
   name: string
   lowlight: any
   defaultLanguage: string | null | undefined
+  knownLanguages: Set<string>
   skipRange?: { from: number; to: number }
 }) {
   const decorations: Decoration[] = []
@@ -141,14 +145,22 @@ function getDecorations({
       return
     }
 
-    let from = block.pos + 1
-    const language = block.node.attrs.language || defaultLanguage
-    const languages = lowlight.listLanguages()
+    const text = block.node.textContent
+    if (!text) return
 
-    const nodes =
-      language && (languages.includes(language) || registered(language) || lowlight.registered?.(language))
-        ? getHighlightNodes(lowlight.highlight(language, block.node.textContent))
-        : getHighlightNodes(lowlight.highlightAuto(block.node.textContent))
+    const rawLanguage = (block.node.attrs.language || defaultLanguage || '').trim().toLowerCase()
+    if (!rawLanguage || PLAIN_TEXT_LANGUAGES.has(rawLanguage)) {
+      return
+    }
+
+    // 仅对已注册语言执行语法高亮：未识别的语言直接跳过，
+    // 避免回退到 lowlight.highlightAuto() 同步遍历 190+ 种语法规则导致切页卡顿
+    if (!knownLanguages.has(rawLanguage) && !registered(rawLanguage) && !lowlight.registered?.(rawLanguage)) {
+      return
+    }
+
+    let from = block.pos + 1
+    const nodes = getHighlightNodes(lowlight.highlight(rawLanguage, text))
 
     parseNodes(nodes).forEach((node) => {
       const to = from + node.text.length
@@ -181,23 +193,29 @@ function LowlightImeSafePlugin({
     throw Error('You should provide an instance of lowlight to use the code-block-lowlight extension')
   }
 
+  const knownLanguages = new Set<string>(lowlight.listLanguages())
+
   const plugin: Plugin<DecorationSet> = new Plugin({
     key: new PluginKey('lowlight-ime-safe'),
 
     state: {
-      init: (_, { doc }) => getDecorations({ doc, name, lowlight, defaultLanguage }),
+      init: (_, { doc }) => getDecorations({ doc, name, lowlight, defaultLanguage, knownLanguages }),
       apply: (transaction, decorationSet, oldState, newState) => {
         if (transaction.getMeta(refreshLowlightAfterImeMeta)) {
           imeDebug('lowlight recompute:refresh-meta', {
             docChanged: transaction.docChanged,
             selection: { from: newState.selection.from, to: newState.selection.to },
           })
-          return getDecorations({ doc: transaction.doc, name, lowlight, defaultLanguage })
+          return getDecorations({ doc: transaction.doc, name, lowlight, defaultLanguage, knownLanguages })
+        }
+
+        if (!transaction.docChanged) {
+          return decorationSet
         }
 
         const activeCodeBlockRange = getActiveCodeBlockRange(newState.doc, name, newState.selection.$head.pos)
 
-        if (transaction.docChanged && isImeComposing() && activeCodeBlockRange) {
+        if (isImeComposing() && activeCodeBlockRange) {
           const node = transaction.doc.nodeAt(activeCodeBlockRange.from)
           imeDebug('lowlight skip active codeBlock during composition', {
             activeCodeBlockRange,
@@ -209,6 +227,7 @@ function LowlightImeSafePlugin({
             name,
             lowlight,
             defaultLanguage,
+            knownLanguages,
             skipRange: activeCodeBlockRange,
           })
         }
@@ -219,18 +238,17 @@ function LowlightImeSafePlugin({
         const newNodes = findChildren(newState.doc, (node) => node.type.name === name)
 
         if (
-          transaction.docChanged &&
-          ([oldNodeName, newNodeName].includes(name) ||
-            newNodes.length !== oldNodes.length ||
-            transaction.steps.some((step) => {
-              const stepWithRange = step as unknown as { from?: number; to?: number }
+          [oldNodeName, newNodeName].includes(name) ||
+          newNodes.length !== oldNodes.length ||
+          transaction.steps.some((step) => {
+            const stepWithRange = step as unknown as { from?: number; to?: number }
 
-              return (
-                stepWithRange.from !== undefined &&
-                stepWithRange.to !== undefined &&
-                oldNodes.some((node) => node.pos >= stepWithRange.from! && node.pos + node.node.nodeSize <= stepWithRange.to!)
-              )
-            }))
+            return (
+              stepWithRange.from !== undefined &&
+              stepWithRange.to !== undefined &&
+              oldNodes.some((node) => node.pos >= stepWithRange.from! && node.pos + node.node.nodeSize <= stepWithRange.to!)
+            )
+          })
         ) {
           imeDebug('lowlight recompute:docChanged', {
             oldNodeName,
@@ -239,10 +257,10 @@ function LowlightImeSafePlugin({
             activeCodeBlockRange,
             stepCount: transaction.steps.length,
           })
-          return getDecorations({ doc: transaction.doc, name, lowlight, defaultLanguage })
+          return getDecorations({ doc: transaction.doc, name, lowlight, defaultLanguage, knownLanguages })
         }
 
-        if (transaction.docChanged && activeCodeBlockRange) {
+        if (activeCodeBlockRange) {
           imeDebug('lowlight map existing decorations', {
             composing: isImeComposing(),
             activeCodeBlockRange,

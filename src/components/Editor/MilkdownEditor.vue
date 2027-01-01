@@ -119,6 +119,7 @@ function handleVortexDelete() {
   }
 
   // 1) 正文纸面：前段轻微蓄力，随后向左下角回收站出口加速坍缩淡出（纯 GPU 合成不掉帧）
+  cancelNoteSwitchAnimation(true)
   cleanupVortexWrapper()
   if (wrapper) {
     wrapper.style.transformOrigin = '5% 95%'
@@ -502,11 +503,8 @@ async function handlePathClick() {
 
 onUnmounted(() => {
   cleanupVortexWrapper()
+  cancelNoteSwitchAnimation()
   if (pathFeedbackTimer) clearTimeout(pathFeedbackTimer)
-  if (switchAnimRaf !== null) {
-    cancelAnimationFrame(switchAnimRaf)
-    switchAnimRaf = null
-  }
 })
 
 // 外部改了正文（顶部标题栏重命名会改正文首行）时，通知 TiptapEditor 原地重置文档
@@ -536,31 +534,85 @@ watch(
 // 追踪目录切换，用于决定垂直滑动方向
 let pendingDirChange: 'up' | 'down' | null = null
 const editorContentWrapperRef = ref<HTMLElement | null>(null)
-const switchAnimClass = ref<string>('')
-let switchAnimRaf: number | null = null
+let switchRaf: number | null = null
+let switchCleanupTimer: ReturnType<typeof setTimeout> | null = null
+
+const SWITCH_ANIM_CLASSES = ['switch-in-right', 'switch-in-left', 'switch-in-down', 'switch-in-up'] as const
+const SWITCH_OFFSETS: Record<'left' | 'right' | 'up' | 'down', string> = {
+  right: 'translate3d(32px, 0, 0)',
+  left: 'translate3d(-32px, 0, 0)',
+  down: 'translate3d(0, 22px, 0)',
+  up: 'translate3d(0, -22px, 0)',
+}
+
+function cancelNoteSwitchAnimation(resetVisual = false) {
+  if (switchRaf !== null) {
+    cancelAnimationFrame(switchRaf)
+    switchRaf = null
+  }
+  if (switchCleanupTimer !== null) {
+    clearTimeout(switchCleanupTimer)
+    switchCleanupTimer = null
+  }
+  if (resetVisual) {
+    const el = editorContentWrapperRef.value
+    if (el) {
+      el.classList.remove(...SWITCH_ANIM_CLASSES)
+      el.style.opacity = ''
+      el.style.transform = ''
+    }
+  }
+}
 
 /**
- * 纯 CSS @keyframes 切页进场动画：
- * 不使用 WAAPI el.animate()（避免 macOS WKWebView 合成层丢帧/白屏），
- * 也不销毁重建 TiptapEditor，通过切换 dir-* class 触发原生 CSS 动画，播完自动清除。
+ * Prep 帧 + 单 rAF @keyframes 切页动画：
+ * 1) 切笔记当帧先清旧动画并将容器隐藏在起点，让浏览器在该帧完成新文档的 Layout/Paint/GPU 纹理上传；
+ * 2) 下一帧挂上 @keyframes class（不受 WKWebView 同 tick 吞 transition 的问题影响），
+ *    由 CoreAnimation 合成器从第 0ms 满帧滑入终点。
  */
 function playNoteSwitchAnimation(dir: 'left' | 'right' | 'up' | 'down') {
   if (vortexDeleting.value) return
   if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-  if (switchAnimRaf !== null) {
-    cancelAnimationFrame(switchAnimRaf)
-    switchAnimRaf = null
-  }
-  switchAnimClass.value = ''
-  switchAnimRaf = requestAnimationFrame(() => {
-    switchAnimRaf = null
-    switchAnimClass.value = `dir-${dir}`
+  const el = editorContentWrapperRef.value
+  if (!el) return
+
+  cancelNoteSwitchAnimation()
+
+  // 阶段 1：摆到起点，等待本帧完成新文档布局与绘制
+  el.classList.remove(...SWITCH_ANIM_CLASSES)
+  el.style.opacity = '0'
+  el.style.transform = SWITCH_OFFSETS[dir]
+
+  // 阶段 2：下一帧启动原生 CSS @keyframes，0 Layout / 0 Paint 纯合成滑入
+  switchRaf = requestAnimationFrame(() => {
+    switchRaf = null
+    const target = editorContentWrapperRef.value
+    if (!target) return
+    target.style.opacity = ''
+    target.style.transform = ''
+    target.classList.add(`switch-in-${dir}`)
+    switchCleanupTimer = setTimeout(() => {
+      switchCleanupTimer = null
+      finishNoteSwitchAnimation()
+    }, 300)
   })
+}
+
+function finishNoteSwitchAnimation() {
+  if (switchCleanupTimer !== null) {
+    clearTimeout(switchCleanupTimer)
+    switchCleanupTimer = null
+  }
+  const el = editorContentWrapperRef.value
+  if (!el) return
+  el.classList.remove(...SWITCH_ANIM_CLASSES)
+  el.style.opacity = ''
+  el.style.transform = ''
 }
 
 function handleSwitchAnimationEnd(e: AnimationEvent) {
   if (e.target === editorContentWrapperRef.value) {
-    switchAnimClass.value = ''
+    finishNoteSwitchAnimation()
   }
 }
 
@@ -1054,7 +1106,7 @@ function handleToggleSourceMode() {
       <div
         ref="editorContentWrapperRef"
         class="editor-content-wrapper"
-        :class="[switchAnimClass, { 'vortex-deleting': vortexDeleting }]"
+        :class="{ 'vortex-deleting': vortexDeleting }"
         @animationend="handleSwitchAnimationEnd"
       >
         <!-- 读取失败：不渲染编辑器，避免把空正文当有效内容编辑 / 写回 -->
@@ -1351,40 +1403,9 @@ function handleToggleSourceMode() {
   background: var(--color-surface) !important;
 }
 
-:global([data-liquid-glass='true']) .source-textarea {
-  background:
-    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.42), transparent 44%),
-    radial-gradient(ellipse at 92% 100%, rgba(120, 175, 255, 0.18), transparent 50%),
-    linear-gradient(
-      160deg,
-      rgba(255, 255, 255, 0.22) 0%,
-      rgba(232, 244, 255, 0.08) 52%,
-      rgba(220, 232, 255, 0.14) 100%
-    ),
-    color-mix(in srgb, var(--note-bg, #ffffff) var(--app-glass-editor-light, 24%), transparent) !important;
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
-    inset 1px 0 0 rgba(255, 255, 255, 0.56),
-    inset 0 -1px 0 rgba(100, 140, 210, 0.2),
-    0 0 0 1px rgba(120, 160, 225, 0.28);
-}
-
-:global([data-theme='dark'][data-liquid-glass='true']) .source-textarea {
-  background:
-    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.14), transparent 46%),
-    radial-gradient(ellipse at 92% 100%, rgba(100, 160, 255, 0.14), transparent 50%),
-    linear-gradient(
-      164deg,
-      rgba(255, 255, 255, 0.07) 0%,
-      rgba(24, 30, 44, 0.1) 50%,
-      rgba(16, 20, 32, 0.18) 100%
-    ),
-    color-mix(in srgb, var(--note-bg, #161820) var(--app-glass-editor-dark, 21%), transparent) !important;
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.28),
-    inset 1px 0 0 rgba(255, 255, 255, 0.12),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
-    0 0 0 1px rgba(255, 255, 255, 0.14);
+:global(html[data-liquid-glass='true'] .source-textarea) {
+  background: transparent !important;
+  box-shadow: none;
 }
 
 /* 反向链接面板：钉在内容下方，展开时自己滚动，不挤压正文 */
@@ -1500,85 +1521,78 @@ function handleToggleSourceMode() {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  /* 仅在切换笔记附带 dir-* class 时触发原生 CSS 动画，播完即卸载 class，不残留合成层 */
-  animation-duration: 320ms;
-  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
-  transform-origin: center center;
+  /* 独立隔离布局与绘制，常驻轻量合成层，避免每次切页临时建层引发 WKWebView 卡顿 */
+  contain: layout paint;
+  transform: translate3d(0, 0, 0);
 }
 
-/* 从右侧进入（下一条笔记） */
-.editor-content-wrapper.dir-right {
+.editor-content-wrapper.switch-in-right,
+.editor-content-wrapper.switch-in-left,
+.editor-content-wrapper.switch-in-down,
+.editor-content-wrapper.switch-in-up {
+  will-change: transform, opacity;
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+}
+
+.editor-content-wrapper.switch-in-right {
   animation-name: note-slide-in-right;
 }
 
-/* 从左侧进入（上一条笔记） */
-.editor-content-wrapper.dir-left {
+.editor-content-wrapper.switch-in-left {
   animation-name: note-slide-in-left;
 }
 
+.editor-content-wrapper.switch-in-down {
+  animation-name: note-slide-in-down;
+}
+
+.editor-content-wrapper.switch-in-up {
+  animation-name: note-slide-in-up;
+}
+
 @keyframes note-slide-in-right {
-  0% {
-    opacity: 0;
-    transform: translate3d(38%, 0, 0) scale(0.94);
+  from {
+    opacity: 0.15;
+    transform: translate3d(32px, 0, 0);
   }
-  20% {
-    opacity: 0.85;
-  }
-  100% {
+  to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes note-slide-in-left {
-  0% {
-    opacity: 0;
-    transform: translate3d(-38%, 0, 0) scale(0.94);
+  from {
+    opacity: 0.15;
+    transform: translate3d(-32px, 0, 0);
   }
-  20% {
-    opacity: 0.85;
-  }
-  100% {
+  to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
-}
-
-/* 从下方进入（下一个目录） */
-.editor-content-wrapper.dir-down {
-  animation-name: note-slide-in-down;
-}
-
-/* 从上方进入（上一个目录） */
-.editor-content-wrapper.dir-up {
-  animation-name: note-slide-in-up;
 }
 
 @keyframes note-slide-in-down {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, 30%, 0) scale(0.94);
+  from {
+    opacity: 0.15;
+    transform: translate3d(0, 22px, 0);
   }
-  20% {
-    opacity: 0.85;
-  }
-  100% {
+  to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes note-slide-in-up {
-  0% {
-    opacity: 0;
-    transform: translate3d(0, -30%, 0) scale(0.94);
+  from {
+    opacity: 0.15;
+    transform: translate3d(0, -22px, 0);
   }
-  20% {
-    opacity: 0.85;
-  }
-  100% {
+  to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1653,8 +1667,6 @@ function handleToggleSourceMode() {
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
   pointer-events: none;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1671,9 +1683,7 @@ function handleToggleSourceMode() {
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
   cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  transition: color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1707,9 +1717,7 @@ function handleToggleSourceMode() {
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
   cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  transition: color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1760,8 +1768,6 @@ function handleToggleSourceMode() {
   font-weight: 500;
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   user-select: none;
   -webkit-user-select: none;
   pointer-events: auto;
@@ -1825,8 +1831,6 @@ function handleToggleSourceMode() {
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
   pointer-events: none;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1843,9 +1847,7 @@ function handleToggleSourceMode() {
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-xs);
   cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  transition: color var(--duration-fast) var(--ease-out), background-color var(--duration-fast) var(--ease-out), transform var(--duration-fast) var(--ease-out);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1928,16 +1930,16 @@ function handleToggleSourceMode() {
 }
 
 /* 全应用液体玻璃：底部悬浮胶囊与控件统一呈现晶莹玻璃质感 */
-:global([data-liquid-glass='true']) .nav-hint,
-:global([data-liquid-glass='true']) .note-indicator,
-:global([data-liquid-glass='true']) .lock-button,
-:global([data-liquid-glass='true']) .source-mode-button,
-:global([data-liquid-glass='true']) .file-path-bar,
-:global([data-liquid-glass='true']) .word-count,
-:global([data-liquid-glass='true']) .search-toggle-btn,
-:global([data-liquid-glass='true']) .color-btn,
-:global([data-liquid-glass='true']) .search-bar {
-  background: linear-gradient(165deg, rgba(255, 255, 255, 0.76), rgba(235, 244, 255, 0.54));
+:global(html[data-liquid-glass='true'] .nav-hint),
+:global(html[data-liquid-glass='true'] .note-indicator),
+:global(html[data-liquid-glass='true'] .lock-button),
+:global(html[data-liquid-glass='true'] .source-mode-button),
+:global(html[data-liquid-glass='true'] .file-path-bar),
+:global(html[data-liquid-glass='true'] .word-count),
+:global(html[data-liquid-glass='true'] .search-toggle-btn),
+:global(html[data-liquid-glass='true'] .color-btn),
+:global(html[data-liquid-glass='true'] .search-bar) {
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.72), rgba(235, 244, 255, 0.48));
   border: 1px solid rgba(110, 145, 200, 0.26);
   box-shadow:
     0 4px 14px -3px rgba(30, 52, 94, 0.16),
@@ -1946,15 +1948,15 @@ function handleToggleSourceMode() {
   -webkit-backdrop-filter: blur(20px) saturate(195%);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .nav-hint,
-:global([data-theme='dark'][data-liquid-glass='true']) .note-indicator,
-:global([data-theme='dark'][data-liquid-glass='true']) .lock-button,
-:global([data-theme='dark'][data-liquid-glass='true']) .source-mode-button,
-:global([data-theme='dark'][data-liquid-glass='true']) .file-path-bar,
-:global([data-theme='dark'][data-liquid-glass='true']) .word-count,
-:global([data-theme='dark'][data-liquid-glass='true']) .search-toggle-btn,
-:global([data-theme='dark'][data-liquid-glass='true']) .color-btn,
-:global([data-theme='dark'][data-liquid-glass='true']) .search-bar {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .nav-hint),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .note-indicator),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .lock-button),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .source-mode-button),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .file-path-bar),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .word-count),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .search-toggle-btn),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .color-btn),
+:global(html[data-theme='dark'][data-liquid-glass='true'] .search-bar) {
   background: linear-gradient(170deg, rgba(44, 48, 62, 0.7), rgba(24, 28, 38, 0.56));
   border-color: rgba(255, 255, 255, 0.15);
   box-shadow:
@@ -1962,14 +1964,14 @@ function handleToggleSourceMode() {
     inset 0 1px 0 rgba(255, 255, 255, 0.2);
 }
 
-:global([data-liquid-glass='true']) .backlinks-panel {
+:global(html[data-liquid-glass='true'] .backlinks-panel) {
   background: color-mix(in srgb, rgba(255, 255, 255, 0.52) 70%, transparent);
   border-top-color: rgba(110, 145, 200, 0.22);
   backdrop-filter: blur(18px) saturate(180%);
   -webkit-backdrop-filter: blur(18px) saturate(180%);
 }
 
-:global([data-theme='dark'][data-liquid-glass='true']) .backlinks-panel {
+:global(html[data-theme='dark'][data-liquid-glass='true'] .backlinks-panel) {
   background: color-mix(in srgb, rgba(24, 28, 38, 0.5) 70%, transparent);
   border-top-color: rgba(255, 255, 255, 0.11);
 }

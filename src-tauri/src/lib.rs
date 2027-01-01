@@ -2801,7 +2801,7 @@ pub fn run() {
                     &window,
                     NSVisualEffectMaterial::HudWindow,
                     Some(NSVisualEffectState::Active),
-                    Some(12.0),
+                    Some(16.0),
                 ).expect("vibrancy failed");
 
                 // 窗口可作为全屏 Space 的辅助窗口，具体显示在哪个 Space 由唤起时的 CGSAddWindowsToSpaces 决定
@@ -2822,7 +2822,7 @@ pub fn run() {
                         let _: () = msg_send![content_view, setWantsLayer: 1i8];
                         let layer: *mut objc2::runtime::AnyObject = msg_send![content_view, layer];
                         if !layer.is_null() {
-                            let _: () = msg_send![layer, setCornerRadius: 12.0f64];
+                            let _: () = msg_send![layer, setCornerRadius: 16.0f64];
                             let _: () = msg_send![layer, setMasksToBounds: 1i8];
                         }
                     }
@@ -2837,7 +2837,7 @@ pub fn run() {
                             let _: () = msg_send![view_ptr, setWantsLayer: 1i8];
                             let webview_layer: *mut objc2::runtime::AnyObject = msg_send![view_ptr, layer];
                             if !webview_layer.is_null() {
-                                let _: () = msg_send![webview_layer, setCornerRadius: 12.0f64];
+                                let _: () = msg_send![webview_layer, setCornerRadius: 16.0f64];
                                 let _: () = msg_send![webview_layer, setMasksToBounds: 1i8];
                             }
                         }
@@ -2951,6 +2951,7 @@ pub fn run() {
             secrets::secret_delete,
             net::ai_chat_stream,
             net::ai_chat_cancel,
+            net::ai_list_models,
             net::fetch_page_html,
             permissions::full_disk_access_status,
             permissions::open_full_disk_access_settings,

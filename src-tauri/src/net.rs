@@ -220,6 +220,95 @@ async fn stream_chat(
     Ok(())
 }
 
+/// 根据用户填写的 Chat Completions 地址推导 `/models` 接口地址
+fn derive_models_url(raw_url: &str) -> Result<reqwest::Url, String> {
+    let mut parsed = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("地址不合法: {e}"))?;
+    let trimmed = parsed.path().trim_end_matches('/');
+    let next_path = if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        format!("{prefix}/models")
+    } else if let Some(prefix) = trimmed.strip_suffix("/completions") {
+        format!("{prefix}/models")
+    } else if trimmed.ends_with("/models") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/models")
+    };
+    parsed.set_path(&next_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed)
+}
+
+/// 从常见 OpenAI 兼容或代理接口的 JSON 中提取模型 ID 列表
+fn extract_model_ids(value: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let arr = value
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| value.get("models").and_then(|v| v.as_array()))
+        .or_else(|| value.as_array());
+
+    if let Some(items) = arr {
+        for item in items {
+            let id = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                .or_else(|| item.get("name").and_then(|v| v.as_str()));
+            if let Some(s) = id.map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|existing| existing == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 获取模型列表：走 Rust 侧发请求，避开 webview CORS 并复用 SSRF 检查
+#[tauri::command]
+pub async fn ai_list_models(url: String, api_key: String) -> Result<Vec<String>, String> {
+    let models_url = derive_models_url(&url)?;
+    ensure_chat_target(&models_url)?;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut request = client
+        .get(models_url)
+        .header("Accept", "application/json");
+    if !api_key.trim().is_empty() {
+        request = request.header("Authorization", format!("Bearer {}", api_key.trim()));
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {e}"))?;
+
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let brief: String = text.chars().take(160).collect();
+        return Err(format!("HTTP {status} {brief}").trim().to_string());
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "返回内容不是有效的 JSON".to_string())?;
+    let models = extract_model_ids(&json);
+    if models.is_empty() {
+        return Err("接口未返回可用模型列表".to_string());
+    }
+    Ok(models)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PageFetch {

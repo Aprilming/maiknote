@@ -24,9 +24,11 @@ import { useWebdavStore } from '@/stores/webdavStore'
 const props = withDefaults(defineProps<{
   width?: number
   visible?: boolean
+  titleBarVisible?: boolean
 }>(), {
   width: 216,
   visible: true,
+  titleBarVisible: false,
 })
 
 const emit = defineEmits<{
@@ -53,9 +55,9 @@ const treeFontScale = computed(() => {
   return Math.min(18, Math.max(11, size)) / 12.5
 })
 
-// 标题栏常显（窗口置顶或设置为常显）时，文件树卡片整体下移，避免顶部的空间切换器被挡住
-const titleBarAlwaysVisible = computed(
-  () => settingStore.settings.alwaysOnTop || settingStore.settings.titleBarBehavior === 'always-show'
+// 标题栏显示（窗口置顶、设置为常显、或自动隐藏模式下悬停唤出）时，文件树卡片整体下移，避免顶部的空间切换器被挡住
+const underTitleBar = computed(
+  () => props.titleBarVisible || settingStore.settings.alwaysOnTop || settingStore.settings.titleBarBehavior === 'always-show'
 )
 const { t } = useI18n()
 
@@ -68,7 +70,7 @@ const fileTreeStyle = computed(() => {
     '--sidebar-w': `${props.width + 10}px`,
     '--tree-fs-scale': treeFontScale.value,
   }
-  if (settingStore.settings.sidebarFollowNoteColor) {
+  if (!settingStore.settings.appLiquidGlass && settingStore.settings.sidebarFollowNoteColor) {
     style['--side-panel-bg'] = 'var(--note-panel)'
   } else {
     const customBg = isDark()
@@ -105,6 +107,7 @@ const fileTreeStyle = computed(() => {
 const sidebarColorPopOpen = ref(false)
 const sidebarFollowNoteColor = computed(() => settingStore.settings.sidebarFollowNoteColor)
 const appLiquidGlass = computed(() => settingStore.settings.appLiquidGlass)
+const effectiveSidebarFollowNoteColor = computed(() => !appLiquidGlass.value && sidebarFollowNoteColor.value)
 const appLiquidGlassIntensity = computed(() => settingStore.settings.appLiquidGlassIntensity)
 const sidebarLiquidGlass = computed(() => settingStore.settings.sidebarLiquidGlass)
 const sidebarLiquidGlassIntensity = computed(() => settingStore.settings.sidebarLiquidGlassIntensity)
@@ -120,7 +123,7 @@ const currentSidebarPresets = computed(() =>
   isDark() ? SIDEBAR_DARK_PRESETS : SIDEBAR_LIGHT_PRESETS
 )
 const isCurrentSidebarColorCustom = computed(() =>
-  !sidebarFollowNoteColor.value && isCustomSidebarColor(currentSidebarColor.value, currentSidebarPresets.value)
+  !effectiveSidebarFollowNoteColor.value && isCustomSidebarColor(currentSidebarColor.value, currentSidebarPresets.value)
 )
 const sidebarColorFallback = computed(() => (isDark() ? '#25262b' : '#f5f6f8'))
 
@@ -1369,7 +1372,7 @@ onBeforeUnmount(() => {
     data-filetree
     :class="{
       resizing,
-      'under-titlebar': titleBarAlwaysVisible,
+      'under-titlebar': underTitleBar,
       'is-cascading': sidebarCascade,
       'is-liquid-glass': effectiveLiquidGlass,
       'is-dark': isDark(),
@@ -1698,7 +1701,7 @@ onBeforeUnmount(() => {
           <span class="sidebar-color-pop-title">{{ $t('fileTree.sidebarColor') }}</span>
           <span class="sidebar-color-pop-badge">
             {{
-              sidebarFollowNoteColor
+              effectiveSidebarFollowNoteColor
                 ? $t('fileTree.sidebarFollowNoteShort')
                 : (currentSidebarColor
                   ? currentSidebarColor.toUpperCase()
@@ -1752,6 +1755,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <button
+          v-if="!appLiquidGlass"
           class="sidebar-follow-row"
           :class="{ active: sidebarFollowNoteColor }"
           type="button"
@@ -1810,7 +1814,7 @@ onBeforeUnmount(() => {
         <div class="sidebar-color-grid">
           <button
             class="sidebar-color-chip sidebar-color-chip-none"
-            :class="{ active: !sidebarFollowNoteColor && !currentSidebarColor }"
+            :class="{ active: !effectiveSidebarFollowNoteColor && !currentSidebarColor }"
             type="button"
             :title="$t('colorPicker.default')"
             @click="setSidebarColor('')"
@@ -1821,7 +1825,7 @@ onBeforeUnmount(() => {
             v-for="color in currentSidebarPresets"
             :key="color"
             class="sidebar-color-chip"
-            :class="{ active: !sidebarFollowNoteColor && currentSidebarColor.toLowerCase() === color.toLowerCase() }"
+            :class="{ active: !effectiveSidebarFollowNoteColor && currentSidebarColor.toLowerCase() === color.toLowerCase() }"
             type="button"
             :style="{ background: color }"
             :title="color.toUpperCase()"
@@ -1872,12 +1876,12 @@ onBeforeUnmount(() => {
         >
           <i class="i-mdi-palette-outline"></i>
           <span
-            v-if="sidebarFollowNoteColor || currentSidebarColor || effectiveLiquidGlass"
+            v-if="effectiveSidebarFollowNoteColor || currentSidebarColor || effectiveLiquidGlass"
             class="sidebar-color-dot"
-            :class="{ 'is-glass': effectiveLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor }"
-            :style="sidebarLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor
+            :class="{ 'is-glass': effectiveLiquidGlass && !effectiveSidebarFollowNoteColor && !currentSidebarColor }"
+            :style="effectiveLiquidGlass && !effectiveSidebarFollowNoteColor && !currentSidebarColor
               ? undefined
-              : { background: sidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"
+              : { background: effectiveSidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"
           ></span>
         </button>
         <button
@@ -2164,13 +2168,18 @@ onBeforeUnmount(() => {
    ================================================================ */
 .file-tree.is-liquid-glass {
   background: transparent;
-  border-color: rgba(110, 140, 190, 0.28);
+  /* 与外窗 16px 圆角保持严格同心弧度（6px 间距 + 10px 内圆角），圆润自然不发平 */
+  margin: 6px 0 6px 6px;
+  border-radius: 10px;
+  border-color: rgba(110, 140, 190, 0.2);
   box-shadow:
-    0 16px 38px -12px rgba(30, 52, 94, 0.18),
-    0 4px 14px -4px rgba(30, 52, 94, 0.09),
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
-    inset 1px 0 0 rgba(255, 255, 255, 0.68),
-    inset 0 -1.5px 0 rgba(100, 130, 180, 0.18);
+    0 10px 26px -14px rgba(30, 52, 94, 0.14),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.72);
+}
+
+/* 悬浮标题栏常显时必须让出顶部位置，不能被 .is-liquid-glass 的 margin: 6px 覆盖 */
+.file-tree.is-liquid-glass.under-titlebar {
+  margin-top: 56px;
 }
 
 .file-tree.is-liquid-glass.is-dark {
@@ -3585,20 +3594,16 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-/* 拖拽调宽 */
+/* 拖拽调宽：骑在右边框外沿，不遮挡内部角标与图标，悬停仅切换光标不显示蓝色竖条 */
 .resize-handle {
   position: absolute;
   top: 0;
-  right: 0;
+  right: -3px;
   width: 6px;
   height: 100%;
   cursor: col-resize;
   z-index: 2;
-  border-radius: 0 12px 12px 0;
-}
-
-.resize-handle:hover {
-  background: color-mix(in srgb, var(--color-primary) 40%, transparent);
+  background: transparent;
 }
 
 /* 右键菜单 */

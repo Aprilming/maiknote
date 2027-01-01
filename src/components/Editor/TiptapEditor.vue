@@ -2,7 +2,7 @@
 import { watch, watchEffect, onMounted, onUnmounted, ref, computed, nextTick } from 'vue'
 import { useEditor, EditorContent, BubbleMenu } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
-import { Extension, getHTMLFromFragment } from '@tiptap/core'
+import { Extension, getHTMLFromFragment, createDocument } from '@tiptap/core'
 import { Paragraph } from '@tiptap/extension-paragraph'
 import { Heading } from '@tiptap/extension-heading'
 import { HardBreak } from '@tiptap/extension-hard-break'
@@ -290,7 +290,7 @@ const emit = defineEmits<{
   update: [markdown: string]
 }>()
 
-const imeDebugEnabled = () => (window as any).__maiknoteImeDebug !== false
+const imeDebugEnabled = () => (window as any).__maiknoteImeDebug === true
 
 const describeDomNode = (node: Node | null): string | null => {
   if (!node) return null
@@ -1378,6 +1378,7 @@ const codeLangOpenPos = ref<number | null>(null)
 const codeLangQuery = ref('')
 const codeLangHoverPos = ref<number | null>(null)
 let codeLangSyncFrame = 0
+let codeLangDelayTimer: ReturnType<typeof setTimeout> | null = null
 
 // 语言标签挂在代码块外面（块的右下角下方），不再压在块内：
 // 与块底边的间隙 + 标签自身高度，用来算“鼠标是否还停在标签区”，否则标签移出块外就无法点击
@@ -1425,11 +1426,23 @@ function syncCodeLangPills() {
 }
 
 function scheduleCodeLangSync() {
+  if (codeLangDelayTimer) {
+    clearTimeout(codeLangDelayTimer)
+    codeLangDelayTimer = null
+  }
   if (codeLangSyncFrame) return
   codeLangSyncFrame = requestAnimationFrame(() => {
     codeLangSyncFrame = 0
     syncCodeLangPills()
   })
+}
+
+function scheduleCodeLangSyncDeferred(delayMs = 360) {
+  if (codeLangDelayTimer) clearTimeout(codeLangDelayTimer)
+  codeLangDelayTimer = setTimeout(() => {
+    codeLangDelayTimer = null
+    scheduleCodeLangSync()
+  }, delayMs)
 }
 
 function closeCodeLangPill() {
@@ -3200,6 +3213,7 @@ const editor = useEditor({
   onTransaction: ({ editor, transaction }) => {
     // 组合进行中绝不改文档（会打断输入法）；等上屏后再由 scheduleCodeBlockRecovery 收尾
     if (!(window as any).__imeComposing && imeCodeBlockGuard) restoreCodeBlockAfterIme()
+    if (!imeDebugEnabled()) return
     const activeCodeBlock = getActiveCodeBlockSnapshot(editor)?.codeBlock
     if (!activeCodeBlock && !isImeEditing() && !transaction.docChanged) return
 
@@ -3286,15 +3300,17 @@ function resetDocument(markdown: string) {
 
   try {
     const renderedMarkdown = markdownImagesForRender(markdown, contentBasePath())
-    ed.commands.setContent(renderedMarkdown, false)
-    // setContent 的整文档替换会进入 prosemirror-history；复用同一个编辑器实例时，
-    // 切到新笔记后按 Cmd+Z 会把上一笔记的内容恢复到当前笔记。用全新的 EditorState
-    // 重建所有插件状态（含撤销栈），文档内容保持刚设置好的新笔记。
+    // 直接将 Markdown 解析为 ProseMirror Doc 并一步构建全新的 EditorState，
+    // 避免先 setContent 再 EditorState.create 导致整篇文档的高亮/装饰/插件初始化跑两遍。
+    const parsedHtml = (ed.storage as any)?.markdown?.parser?.parse(renderedMarkdown) ?? renderedMarkdown
     const currentState = ed.state
+    const newDoc = createDocument(parsedHtml, currentState.schema, ed.options.parseOptions, {
+      errorOnInvalidContent: ed.options.enableContentCheck,
+    })
     const freshState = EditorState.create({
       schema: currentState.schema,
-      doc: currentState.doc,
-      selection: Selection.atStart(currentState.doc),
+      doc: newDoc,
+      selection: Selection.atStart(newDoc),
       plugins: currentState.plugins,
     })
     ed.view.updateState(freshState)
@@ -3305,10 +3321,11 @@ function resetDocument(markdown: string) {
     console.error('[TiptapEditor] resetDocument failed:', e)
   }
 
-  // 滚动条归零并刷新代码块语言按钮
+  // 滚动条归零；代码块语言浮层延后到切页动画结束后再测量，避免动画首帧强触发回流
   const wrapper = ed.view?.dom?.closest('.tiptap-wrapper') as HTMLElement | null
   if (wrapper) wrapper.scrollTop = 0
-  scheduleCodeLangSync()
+  if (codeLangPills.value.length) codeLangPills.value = []
+  scheduleCodeLangSyncDeferred()
 }
 
 // 切换笔记 / 外部强制重载（标题栏改名、重试读取成功）
@@ -3444,6 +3461,10 @@ onUnmounted(() => {
   if (codeLangSyncFrame) {
     cancelAnimationFrame(codeLangSyncFrame)
     codeLangSyncFrame = 0
+  }
+  if (codeLangDelayTimer) {
+    clearTimeout(codeLangDelayTimer)
+    codeLangDelayTimer = null
   }
 })
 
@@ -3963,43 +3984,10 @@ defineExpose({
   box-shadow: var(--note-frame-ring, none);
 }
 
-/* 全应用液体玻璃：编辑区转为高通透晶莹玻璃纸面，让原生桌面磨玻璃透出，同时保留立体高光棱边 */
-:global([data-liquid-glass='true']) .tiptap-wrapper {
-  background:
-    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.42), transparent 44%),
-    radial-gradient(ellipse at 92% 100%, rgba(120, 175, 255, 0.18), transparent 50%),
-    linear-gradient(
-      160deg,
-      rgba(255, 255, 255, 0.22) 0%,
-      rgba(232, 244, 255, 0.08) 52%,
-      rgba(220, 232, 255, 0.14) 100%
-    ),
-    color-mix(in srgb, var(--note-bg, #ffffff) var(--app-glass-editor-light, 24%), transparent);
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
-    inset 1px 0 0 rgba(255, 255, 255, 0.56),
-    inset 0 -1px 0 rgba(100, 140, 210, 0.2),
-    0 8px 28px -10px rgba(30, 52, 94, 0.14),
-    0 0 0 1px rgba(120, 160, 225, 0.28);
-}
-
-:global([data-theme='dark'][data-liquid-glass='true']) .tiptap-wrapper {
-  background:
-    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.14), transparent 46%),
-    radial-gradient(ellipse at 92% 100%, rgba(100, 160, 255, 0.14), transparent 50%),
-    linear-gradient(
-      164deg,
-      rgba(255, 255, 255, 0.07) 0%,
-      rgba(24, 30, 44, 0.1) 50%,
-      rgba(16, 20, 32, 0.18) 100%
-    ),
-    color-mix(in srgb, var(--note-bg, #161820) var(--app-glass-editor-dark, 21%), transparent);
-  box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.28),
-    inset 1px 0 0 rgba(255, 255, 255, 0.12),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
-    0 10px 32px -10px rgba(0, 0, 0, 0.48),
-    0 0 0 1px rgba(255, 255, 255, 0.14);
+/* 全应用液体玻璃：编辑区保持完全透明且去掉内框线，直接与整窗液体玻璃融为一体 */
+:global(html[data-liquid-glass='true'] .tiptap-wrapper) {
+  background: transparent;
+  box-shadow: none;
 }
 
 /* AI 结果预览面板 */

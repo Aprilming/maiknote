@@ -61,6 +61,8 @@ const { latestVersion, updateAvailable, checkForUpdatesIfDue, downloadAndInstall
 
 // 当前页面：'editor' | 'settings' | 'search'
 const currentView = ref<'editor' | 'settings' | 'search'>('editor')
+// 标题栏当前是否处于可见状态（常显、置顶或自动隐藏模式下悬停唤出），供侧栏让出顶部空间
+const titleBarVisible = ref(false)
 // 左侧文件树（侧边栏）显示状态与宽度，持久化到 localStorage
 const sidebarVisible = ref(localStorage.getItem('sidebar.visible') !== 'false')
 const sidebarWidth = ref(clampSidebarWidth(Number(localStorage.getItem('sidebar.width')) || 216))
@@ -223,10 +225,14 @@ watch(() => settingStore.settings.appLiquidGlass, (enabled) => {
 // 当前笔记的背景色提升成全局变量：编辑器内是局部 --note-bg，侧栏等外围面板拿不到，
 // 这里挂到根节点，悬浮面板（文件树卡片）才能跟笔记背景同色。
 // 颜色要按当前主题适配，否则暗色主题下会出现「亮纸底 + 浅色文字」
+let lastGlobalNoteBg = ''
 watchEffect(() => {
   const color = noteStore.currentNote?.backgroundColor
+  const next = color ? adaptNoteColor(color, currentTheme.value) : ''
+  if (next === lastGlobalNoteBg) return
+  lastGlobalNoteBg = next
   const root = document.documentElement
-  if (color) root.style.setProperty('--note-bg-global', adaptNoteColor(color, currentTheme.value))
+  if (next) root.style.setProperty('--note-bg-global', next)
   else root.style.removeProperty('--note-bg-global')
 })
 
@@ -255,8 +261,8 @@ watchEffect(() => {
   root.setAttribute('data-liquid-glass', 'true')
   root.style.setProperty('--app-glass-blur', `${Math.round(14 + k * 28)}px`)
   root.style.setProperty('--app-glass-sat', `${Math.round(150 + k * 130)}%`)
-  root.style.setProperty('--app-glass-shell-light', `${Math.round(34 - k * 26)}%`)
-  root.style.setProperty('--app-glass-shell-dark', `${Math.round(30 - k * 22)}%`)
+  root.style.setProperty('--app-glass-shell-light', `${Math.round(46 - k * 34)}%`)
+  root.style.setProperty('--app-glass-shell-dark', `${Math.round(42 - k * 30)}%`)
   root.style.setProperty('--app-glass-editor-light', `${Math.round(44 - k * 34)}%`)
   root.style.setProperty('--app-glass-editor-dark', `${Math.round(38 - k * 28)}%`)
   root.style.setProperty('--app-glass-card-light', `${Math.round(52 - k * 34)}%`)
@@ -450,7 +456,10 @@ onUnmounted(() => {
 <template>
   <div
     class="app-container"
-    :class="{ 'is-liquid-glass': settingStore.settings.appLiquidGlass }"
+    :class="{
+      'is-liquid-glass': settingStore.settings.appLiquidGlass,
+      'is-dark': currentTheme === 'dark',
+    }"
     :style="contentStyle"
   >
     <!-- 全应用 Liquid Glass 独立光学壳层：承载整窗折射底、顶部曲面高光与 1.5px 棱镜描边环 -->
@@ -464,7 +473,12 @@ onUnmounted(() => {
       </div>
     </div>
     <div v-else class="app-content">
-      <TitleBar v-if="currentView !== 'settings'" @open-settings="openSettings" @open-search="openSearchPage" />
+      <TitleBar
+        v-if="currentView !== 'settings'"
+        @open-settings="openSettings"
+        @open-search="openSearchPage"
+        @visible-change="titleBarVisible = $event"
+      />
       <SearchPage v-if="currentView === 'search'" @close="closeSearchPage" />
       <Settings v-else-if="currentView === 'settings'" @back="closeSettings" />
       <div v-else class="editor-view">
@@ -473,6 +487,7 @@ onUnmounted(() => {
             v-show="sidebarVisible"
             :visible="sidebarVisible"
             :width="sidebarWidth"
+            :title-bar-visible="titleBarVisible"
             @collapse="toggleSidebar"
             @resize="handleSidebarResize"
             @open-settings="openSettings"
@@ -543,99 +558,87 @@ onUnmounted(() => {
   position: relative;
   /* 确保容器真正透明 */
   background: transparent;
-  /* 裁剪圆角 - 与原生 NSVisualEffectView 圆角 (12px) 保持一致 */
+  /* 裁剪圆角 - 与原生 NSVisualEffectView 圆角 (16px) 保持一致 */
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: 16px;
 }
 
 /* ================================================================
    全应用 Liquid Glass 整窗光学壳层：
    - .app-liquid-glass-bg (z-index: 0)：真正高通透的晶莹底膜，让原生 macOS vibrancy 大面积透出
-   - .app-liquid-glass-rim (z-index: 90)：顶层曲面反光 + 2px 棱镜色散玻璃描边，不被任何视图遮挡
+   - .app-liquid-glass-rim (z-index: 90)：顶层曲面反光 + 1px 连续棱镜玻璃描边，不被任何视图遮挡
    ================================================================ */
 .app-liquid-glass-bg {
   position: absolute;
   inset: 0;
-  border-radius: 12px;
+  border-radius: 16px;
   pointer-events: none;
   z-index: 0;
   overflow: hidden;
   background:
-    radial-gradient(85% 55% at 15% 0%, rgba(255, 255, 255, 0.34) 0%, transparent 68%),
-    radial-gradient(70% 50% at 88% 100%, rgba(120, 178, 255, 0.22) 0%, rgba(180, 148, 255, 0.12) 45%, transparent 72%),
+    radial-gradient(70% 50% at 88% 100%, rgba(120, 178, 255, 0.2) 0%, rgba(180, 148, 255, 0.1) 45%, transparent 72%),
     color-mix(in srgb, var(--note-panel, #ffffff) var(--app-glass-shell-light, 18%), transparent);
-  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
-  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
+  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.03);
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.03);
 }
 
-:global([data-theme='dark']) .app-liquid-glass-bg {
+.app-container.is-dark .app-liquid-glass-bg {
   background:
-    radial-gradient(85% 50% at 18% 0%, rgba(170, 210, 255, 0.12) 0%, transparent 65%),
     radial-gradient(75% 50% at 85% 100%, rgba(100, 160, 255, 0.14) 0%, rgba(165, 130, 255, 0.08) 45%, transparent 72%),
     color-mix(in srgb, var(--note-panel, #14161e) var(--app-glass-shell-dark, 17%), transparent);
-  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.08);
-  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.08);
+  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
 }
 
 .app-liquid-glass-rim {
   position: absolute;
   inset: 0;
-  border-radius: 12px;
+  border-radius: 16px;
   pointer-events: none;
   z-index: 90;
   overflow: hidden;
   box-shadow:
-    inset 0 2px 0 rgba(255, 255, 255, 0.92),
-    inset 1.5px 0 0 rgba(255, 255, 255, 0.62),
-    inset -1px 0 0 rgba(130, 175, 255, 0.28),
-    inset 0 -2px 0 rgba(100, 145, 220, 0.26),
-    inset 0 0 22px rgba(255, 255, 255, 0.18);
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.28),
+    inset 0 0 14px rgba(255, 255, 255, 0.06);
 }
 
-:global([data-theme='dark']) .app-liquid-glass-rim {
+.app-container.is-dark .app-liquid-glass-rim {
   box-shadow:
-    inset 0 1.5px 0 rgba(255, 255, 255, 0.36),
-    inset 1px 0 0 rgba(255, 255, 255, 0.16),
-    inset -1px 0 0 rgba(130, 180, 255, 0.14),
-    inset 0 -1.5px 0 rgba(0, 0, 0, 0.45),
-    inset 0 0 24px rgba(130, 185, 255, 0.08);
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.2),
+    inset 0 0 18px rgba(130, 185, 255, 0.06);
 }
 
-/* 顶部曲面镜面反光弧 + 底部冷蓝/淡紫折射回光 */
+/* 柔和的底部冷蓝/淡紫折射回光，不给顶部拉长白条 */
 .app-liquid-glass-rim::before {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
   background:
-    radial-gradient(120% 16% at 28% 0%, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.18) 46%, transparent 78%),
-    linear-gradient(132deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.04) 22%, transparent 40%),
-    radial-gradient(95% 18% at 78% 102%, rgba(96, 165, 250, 0.26) 0%, rgba(167, 139, 250, 0.15) 45%, transparent 78%);
+    radial-gradient(85% 16% at 78% 102%, rgba(96, 165, 250, 0.18) 0%, rgba(167, 139, 250, 0.1) 46%, transparent 78%);
   opacity: var(--app-glass-sheen, 0.74);
   pointer-events: none;
 }
 
-:global([data-theme='dark']) .app-liquid-glass-rim::before {
+.app-container.is-dark .app-liquid-glass-rim::before {
   background:
-    radial-gradient(115% 14% at 30% 0%, rgba(255, 255, 255, 0.18) 0%, rgba(180, 215, 255, 0.05) 48%, transparent 76%),
-    linear-gradient(135deg, rgba(255, 255, 255, 0.07) 0%, transparent 28%),
-    radial-gradient(90% 16% at 75% 102%, rgba(96, 165, 250, 0.18) 0%, rgba(167, 139, 250, 0.1) 46%, transparent 78%);
+    radial-gradient(85% 16% at 75% 102%, rgba(96, 165, 250, 0.15) 0%, rgba(167, 139, 250, 0.08) 46%, transparent 78%);
   opacity: var(--app-glass-sheen, 0.74);
 }
 
-/* 整窗 2px 棱镜色散玻璃描边环 */
+/* 整窗 1px 柔和连续玻璃描边环：四周均匀冷灰蓝/淡紫过渡，上边不发白 */
 .app-liquid-glass-rim::after {
   content: '';
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 2px;
+  padding: 1px;
   background: linear-gradient(
-    142deg,
-    rgba(255, 255, 255, 0.98) 0%,
-    rgba(96, 180, 255, 0.62) 28%,
-    rgba(175, 135, 255, 0.52) 60%,
-    rgba(255, 255, 255, 0.92) 100%
+    145deg,
+    rgba(145, 160, 185, 0.36) 0%,
+    rgba(120, 165, 225, 0.38) 38%,
+    rgba(165, 145, 225, 0.32) 70%,
+    rgba(145, 160, 185, 0.36) 100%
   );
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
@@ -645,14 +648,14 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
-:global([data-theme='dark']) .app-liquid-glass-rim::after {
-  padding: 1.5px;
+.app-container.is-dark .app-liquid-glass-rim::after {
+  padding: 1px;
   background: linear-gradient(
     145deg,
-    rgba(255, 255, 255, 0.55) 0%,
-    rgba(110, 185, 255, 0.34) 32%,
-    rgba(175, 145, 255, 0.28) 65%,
-    rgba(255, 255, 255, 0.38) 100%
+    rgba(255, 255, 255, 0.26) 0%,
+    rgba(120, 185, 255, 0.24) 36%,
+    rgba(170, 145, 255, 0.2) 68%,
+    rgba(255, 255, 255, 0.24) 100%
   );
   opacity: var(--app-glass-rim, 0.76);
 }
@@ -667,8 +670,8 @@ onUnmounted(() => {
   z-index: 0;
   overflow: hidden;
   background: transparent !important;
-  /* 圆角 - 与原生 NSVisualEffectView 圆角 (12px) 保持一致 */
-  border-radius: 12px;
+  /* 圆角 - 与原生 NSVisualEffectView 圆角 (16px) 保持一致 */
+  border-radius: 16px;
 }
 
 /* 深色模式毛玻璃 - 由 macOS 原生 NSVisualEffectView 渲染 */
@@ -704,8 +707,8 @@ onUnmounted(() => {
   height: 100%;
   /* 内容区域完全透明，让毛玻璃透出来 */
   background: transparent;
-  /* 圆角 - 与原生 NSVisualEffectView 圆角 (12px) 保持一致 */
-  border-radius: 12px;
+  /* 圆角 - 与原生 NSVisualEffectView 圆角 (16px) 保持一致 */
+  border-radius: 16px;
 }
 
 /* 加载遮罩 */
@@ -857,7 +860,7 @@ onUnmounted(() => {
   -webkit-backdrop-filter: blur(18px) saturate(190%);
 }
 
-:global([data-theme='dark']) .app-container.is-liquid-glass .sidebar-open-btn {
+.app-container.is-liquid-glass.is-dark .sidebar-open-btn {
   background: linear-gradient(170deg, rgba(44, 48, 60, 0.74), rgba(24, 28, 38, 0.62));
   border-color: rgba(255, 255, 255, 0.16);
   box-shadow:
@@ -875,7 +878,7 @@ onUnmounted(() => {
   -webkit-backdrop-filter: blur(24px) saturate(200%);
 }
 
-:global([data-theme='dark']) .app-container.is-liquid-glass .update-toast {
+.app-container.is-liquid-glass.is-dark .update-toast {
   background: linear-gradient(170deg, rgba(38, 42, 54, 0.78), rgba(22, 25, 34, 0.68));
   border-color: rgba(255, 255, 255, 0.16);
   box-shadow:
