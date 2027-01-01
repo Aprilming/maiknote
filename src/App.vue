@@ -213,6 +213,13 @@ watch(updateAvailable, (val) => {
 // 监听透明度变化，同步 surface 背景色
 watch(() => settingStore.settings.windowAlpha, updateSurfaceColor, { immediate: true })
 
+// 开启全应用液体玻璃时，将原生窗口整体 alpha 保持在 1.0（文字不发虚，仅由玻璃材质控制通透）；
+// 关闭后自动恢复用户之前设置的 windowAlpha
+watch(() => settingStore.settings.appLiquidGlass, (enabled) => {
+  const targetAlpha = enabled ? 1.0 : settingStore.settings.windowAlpha
+  invoke('set_window_alpha', { alpha: targetAlpha }).catch(() => {})
+})
+
 // 当前笔记的背景色提升成全局变量：编辑器内是局部 --note-bg，侧栏等外围面板拿不到，
 // 这里挂到根节点，悬浮面板（文件树卡片）才能跟笔记背景同色。
 // 颜色要按当前主题适配，否则暗色主题下会出现「亮纸底 + 浅色文字」
@@ -223,10 +230,45 @@ watchEffect(() => {
   else root.style.removeProperty('--note-bg-global')
 })
 
-// 当 windowAlpha = 1.0 时，内容容器使用不透明背景，防止任何透明区域露出毛玻璃
-// 当 windowAlpha < 1.0 时，外层透明不叠加底色，让 macOS 原生 NSVisualEffectView 磨玻璃直接透出
+// 全应用液体玻璃：在 :root 注入开关属性与光学强度变量，供整个应用（窗口/编辑区/标题栏/侧栏/设置/搜索/弹窗）共享
+watchEffect(() => {
+  const root = document.documentElement
+  const enabled = settingStore.settings.appLiquidGlass
+  if (!enabled) {
+    root.removeAttribute('data-liquid-glass')
+    const vars = [
+      '--app-glass-blur',
+      '--app-glass-sat',
+      '--app-glass-shell-light',
+      '--app-glass-shell-dark',
+      '--app-glass-editor-light',
+      '--app-glass-editor-dark',
+      '--app-glass-card-light',
+      '--app-glass-card-dark',
+      '--app-glass-sheen',
+      '--app-glass-rim',
+    ]
+    for (const v of vars) root.style.removeProperty(v)
+    return
+  }
+  const k = Math.min(1, Math.max(0, (settingStore.settings.appLiquidGlassIntensity ?? 60) / 100))
+  root.setAttribute('data-liquid-glass', 'true')
+  root.style.setProperty('--app-glass-blur', `${Math.round(14 + k * 28)}px`)
+  root.style.setProperty('--app-glass-sat', `${Math.round(150 + k * 130)}%`)
+  root.style.setProperty('--app-glass-shell-light', `${Math.round(34 - k * 26)}%`)
+  root.style.setProperty('--app-glass-shell-dark', `${Math.round(30 - k * 22)}%`)
+  root.style.setProperty('--app-glass-editor-light', `${Math.round(44 - k * 34)}%`)
+  root.style.setProperty('--app-glass-editor-dark', `${Math.round(38 - k * 28)}%`)
+  root.style.setProperty('--app-glass-card-light', `${Math.round(52 - k * 34)}%`)
+  root.style.setProperty('--app-glass-card-dark', `${Math.round(44 - k * 28)}%`)
+  root.style.setProperty('--app-glass-sheen', (0.35 + k * 0.65).toFixed(2))
+  root.style.setProperty('--app-glass-rim', (0.4 + k * 0.6).toFixed(2))
+})
+
+// 当 windowAlpha = 1.0 且未开全应用液体玻璃时，内容容器使用不透明背景，防止任何透明区域露出毛玻璃
+// 当 windowAlpha < 1.0 或开启全应用液体玻璃时，外层透明不叠加实底色，让 macOS 原生 NSVisualEffectView 磨玻璃直接透出
 const contentStyle = computed(() => {
-  if (settingStore.settings.windowAlpha < 1.0) {
+  if (settingStore.settings.appLiquidGlass || settingStore.settings.windowAlpha < 1.0) {
     return { background: 'transparent' }
   }
   const useNotePanel = currentView.value === 'editor' && settingStore.settings.noteBorderWidth === 0
@@ -312,8 +354,8 @@ onMounted(async () => {
   // 启动时把 macOS 应用图标同步成设置里选中的 Logo（后台进行，不阻塞界面）
   void syncAppIcon(settingStore.settings.noteLogoVariant)
 
-  // 应用窗口透明度
-  if (settingStore.settings.windowAlpha < 1.0) {
+  // 应用窗口透明度（全应用液体玻璃开启时由玻璃强度统一控制通透，保持原生窗口 alpha=1.0）
+  if (!settingStore.settings.appLiquidGlass && settingStore.settings.windowAlpha < 1.0) {
     await invoke('set_window_alpha', { alpha: settingStore.settings.windowAlpha })
   }
 
@@ -406,7 +448,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-container" :style="contentStyle">
+  <div
+    class="app-container"
+    :class="{ 'is-liquid-glass': settingStore.settings.appLiquidGlass }"
+    :style="contentStyle"
+  >
+    <!-- 全应用 Liquid Glass 独立光学壳层：承载整窗折射底、顶部曲面高光与 1.5px 棱镜描边环 -->
+    <div v-if="settingStore.settings.appLiquidGlass" class="app-liquid-glass-bg" aria-hidden="true"></div>
     <div class="app-background" :class="{ 'show-grid': settingStore.settings.showGrid }"></div>
     <!-- 加载遮罩 - 防止开机自启时iCloud未准备好导致空白 -->
     <div v-if="!isAppReady" class="app-loading">
@@ -480,6 +528,9 @@ onUnmounted(() => {
 
     <!-- 应用内确认框：WKWebView 不支持 window.confirm，统一走这里 -->
     <ConfirmDialog />
+
+    <!-- 全应用 Liquid Glass 顶层棱镜描边 + 曲面高光层（z-index 置于内容之上且不拦截点击，确保玻璃高光与棱镜边缘不被编辑区/设置页遮住） -->
+    <div v-if="settingStore.settings.appLiquidGlass" class="app-liquid-glass-rim" aria-hidden="true"></div>
   </div>
 </template>
 
@@ -495,6 +546,115 @@ onUnmounted(() => {
   /* 裁剪圆角 - 与原生 NSVisualEffectView 圆角 (12px) 保持一致 */
   overflow: hidden;
   border-radius: 12px;
+}
+
+/* ================================================================
+   全应用 Liquid Glass 整窗光学壳层：
+   - .app-liquid-glass-bg (z-index: 0)：真正高通透的晶莹底膜，让原生 macOS vibrancy 大面积透出
+   - .app-liquid-glass-rim (z-index: 90)：顶层曲面反光 + 2px 棱镜色散玻璃描边，不被任何视图遮挡
+   ================================================================ */
+.app-liquid-glass-bg {
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(85% 55% at 15% 0%, rgba(255, 255, 255, 0.34) 0%, transparent 68%),
+    radial-gradient(70% 50% at 88% 100%, rgba(120, 178, 255, 0.22) 0%, rgba(180, 148, 255, 0.12) 45%, transparent 72%),
+    color-mix(in srgb, var(--note-panel, #ffffff) var(--app-glass-shell-light, 18%), transparent);
+  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.06);
+}
+
+:global([data-theme='dark']) .app-liquid-glass-bg {
+  background:
+    radial-gradient(85% 50% at 18% 0%, rgba(170, 210, 255, 0.12) 0%, transparent 65%),
+    radial-gradient(75% 50% at 85% 100%, rgba(100, 160, 255, 0.14) 0%, rgba(165, 130, 255, 0.08) 45%, transparent 72%),
+    color-mix(in srgb, var(--note-panel, #14161e) var(--app-glass-shell-dark, 17%), transparent);
+  backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.08);
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 31px)) saturate(var(--app-glass-sat, 228%)) brightness(1.08);
+}
+
+.app-liquid-glass-rim {
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+  pointer-events: none;
+  z-index: 90;
+  overflow: hidden;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.92),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.62),
+    inset -1px 0 0 rgba(130, 175, 255, 0.28),
+    inset 0 -2px 0 rgba(100, 145, 220, 0.26),
+    inset 0 0 22px rgba(255, 255, 255, 0.18);
+}
+
+:global([data-theme='dark']) .app-liquid-glass-rim {
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.36),
+    inset 1px 0 0 rgba(255, 255, 255, 0.16),
+    inset -1px 0 0 rgba(130, 180, 255, 0.14),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.45),
+    inset 0 0 24px rgba(130, 185, 255, 0.08);
+}
+
+/* 顶部曲面镜面反光弧 + 底部冷蓝/淡紫折射回光 */
+.app-liquid-glass-rim::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(120% 16% at 28% 0%, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.18) 46%, transparent 78%),
+    linear-gradient(132deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.04) 22%, transparent 40%),
+    radial-gradient(95% 18% at 78% 102%, rgba(96, 165, 250, 0.26) 0%, rgba(167, 139, 250, 0.15) 45%, transparent 78%);
+  opacity: var(--app-glass-sheen, 0.74);
+  pointer-events: none;
+}
+
+:global([data-theme='dark']) .app-liquid-glass-rim::before {
+  background:
+    radial-gradient(115% 14% at 30% 0%, rgba(255, 255, 255, 0.18) 0%, rgba(180, 215, 255, 0.05) 48%, transparent 76%),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.07) 0%, transparent 28%),
+    radial-gradient(90% 16% at 75% 102%, rgba(96, 165, 250, 0.18) 0%, rgba(167, 139, 250, 0.1) 46%, transparent 78%);
+  opacity: var(--app-glass-sheen, 0.74);
+}
+
+/* 整窗 2px 棱镜色散玻璃描边环 */
+.app-liquid-glass-rim::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 2px;
+  background: linear-gradient(
+    142deg,
+    rgba(255, 255, 255, 0.98) 0%,
+    rgba(96, 180, 255, 0.62) 28%,
+    rgba(175, 135, 255, 0.52) 60%,
+    rgba(255, 255, 255, 0.92) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: var(--app-glass-rim, 0.76);
+  pointer-events: none;
+}
+
+:global([data-theme='dark']) .app-liquid-glass-rim::after {
+  padding: 1.5px;
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.55) 0%,
+    rgba(110, 185, 255, 0.34) 32%,
+    rgba(175, 145, 255, 0.28) 65%,
+    rgba(255, 255, 255, 0.38) 100%
+  );
+  opacity: var(--app-glass-rim, 0.76);
 }
 
 /* 毛玻璃背景层 - 由 macOS 原生 NSVisualEffectView 渲染 */
@@ -684,6 +844,43 @@ onUnmounted(() => {
 
 .sidebar-open-btn:active {
   transform: scale(0.92);
+}
+
+.app-container.is-liquid-glass .sidebar-open-btn {
+  opacity: 0.85;
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.78), rgba(235, 244, 255, 0.56));
+  border: 1px solid rgba(110, 145, 200, 0.28);
+  box-shadow:
+    0 4px 12px -2px rgba(30, 52, 94, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(18px) saturate(190%);
+  -webkit-backdrop-filter: blur(18px) saturate(190%);
+}
+
+:global([data-theme='dark']) .app-container.is-liquid-glass .sidebar-open-btn {
+  background: linear-gradient(170deg, rgba(44, 48, 60, 0.74), rgba(24, 28, 38, 0.62));
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 4px 14px -2px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.app-container.is-liquid-glass .update-toast {
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.82), rgba(236, 244, 255, 0.68));
+  border-color: rgba(110, 145, 200, 0.32);
+  box-shadow:
+    0 12px 32px -6px rgba(30, 52, 94, 0.22),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(24px) saturate(200%);
+  -webkit-backdrop-filter: blur(24px) saturate(200%);
+}
+
+:global([data-theme='dark']) .app-container.is-liquid-glass .update-toast {
+  background: linear-gradient(170deg, rgba(38, 42, 54, 0.78), rgba(22, 25, 34, 0.68));
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 12px 34px -6px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
 .update-toast {

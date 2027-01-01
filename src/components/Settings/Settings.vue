@@ -531,7 +531,10 @@ const searchItems = computed(() => {
     { id: 'ipApiUrl', category: 'general', labelKey: 'settings.ipApiUrl', descKey: 'settings.ipApiUrlDesc' },
 
     { id: 'theme', category: 'appearance', labelKey: 'settings.themeMode' },
-    { id: 'transparency', category: 'appearance', labelKey: 'settings.windowTransparency' },
+    { id: 'appLiquidGlass', category: 'appearance', labelKey: 'settings.appLiquidGlass', descKey: 'settings.appLiquidGlassDesc' },
+    ...(settingStore.settings.appLiquidGlass
+      ? [{ id: 'appLiquidGlassIntensity', category: 'appearance' as CategoryKey, labelKey: 'settings.appLiquidGlassIntensity', descKey: 'settings.appLiquidGlassIntensityDesc' }]
+      : [{ id: 'transparency', category: 'appearance' as CategoryKey, labelKey: 'settings.windowTransparency' }]),
     { id: 'defaultNoteBg', category: 'appearance', labelKey: 'settings.defaultNoteBg', descKey: 'settings.defaultNoteBgDesc' },
     { id: 'fontSize', category: 'appearance', labelKey: 'settings.editorFontSize' },
     { id: 'tabSize', category: 'appearance', labelKey: 'settings.tabSize' },
@@ -1474,7 +1477,56 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     </div>
                   </div>
 
-                  <div class="row" data-setting-id="transparency">
+                  <div class="row" data-setting-id="appLiquidGlass">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.appLiquidGlass') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.appLiquidGlassDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <button
+                      class="switch"
+                      :class="{ on: settingStore.settings.appLiquidGlass }"
+                      type="button"
+                      role="switch"
+                      :aria-checked="settingStore.settings.appLiquidGlass"
+                      @click="settingStore.updateSettings('appLiquidGlass', !settingStore.settings.appLiquidGlass)"
+                    >
+                      <span class="switch-knob"></span>
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="settingStore.settings.appLiquidGlass"
+                    class="row"
+                    data-setting-id="appLiquidGlassIntensity"
+                  >
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.appLiquidGlassIntensity') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.appLiquidGlassIntensityDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <div class="slider-wrap">
+                      <input
+                        class="range"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        :value="settingStore.settings.appLiquidGlassIntensity"
+                        :style="{ '--fill': `${settingStore.settings.appLiquidGlassIntensity}%` }"
+                        @input="settingStore.updateSettings('appLiquidGlassIntensity', Number(($event.target as HTMLInputElement).value))"
+                      />
+                      <span class="slider-val">{{ settingStore.settings.appLiquidGlassIntensity }}%</span>
+                    </div>
+                  </div>
+
+                  <div v-else class="row" data-setting-id="transparency">
                     <div class="row-left">
                       <span class="row-title">{{ $t('settings.windowTransparency') }}</span>
                     </div>
@@ -4832,5 +4884,68 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* ================================================================
+   全应用 Liquid Glass 下的设置页皮肤
+   底壳完全透明露出整窗原生 vibrancy + 棱镜壳层，左侧栏与设置卡片转为高通透晶莹玻璃
+   ================================================================ */
+:global([data-liquid-glass='true']) .settings-page {
+  --st-bg: transparent;
+  --st-sidebar: linear-gradient(
+    170deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    color-mix(in srgb, #f0f5ff var(--app-glass-card-light, 32%), transparent) 100%
+  );
+  --st-panel: color-mix(in srgb, #ffffff var(--app-glass-card-light, 32%), transparent);
+  --st-chip: rgba(255, 255, 255, 0.52);
+  --st-panel-border: rgba(110, 150, 215, 0.3);
+  --st-divider: rgba(110, 150, 215, 0.24);
+  --st-row-line: rgba(110, 150, 215, 0.16);
+  --st-sunken: rgba(110, 150, 215, 0.14);
+  --st-hover: rgba(255, 255, 255, 0.38);
+  --st-shadow:
+    0 10px 28px -8px rgba(30, 52, 94, 0.16),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.92);
+  background: transparent;
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .settings-page {
+  --st-bg: transparent;
+  --st-sidebar: linear-gradient(
+    172deg,
+    rgba(255, 255, 255, 0.08) 0%,
+    color-mix(in srgb, #181c28 var(--app-glass-card-dark, 27%), transparent) 100%
+  );
+  --st-panel: color-mix(in srgb, #242836 var(--app-glass-card-dark, 27%), transparent);
+  --st-chip: rgba(255, 255, 255, 0.12);
+  --st-panel-border: rgba(255, 255, 255, 0.18);
+  --st-divider: rgba(255, 255, 255, 0.12);
+  --st-row-line: rgba(255, 255, 255, 0.09);
+  --st-sunken: rgba(255, 255, 255, 0.1);
+  --st-hover: rgba(255, 255, 255, 0.1);
+  --st-shadow:
+    0 12px 30px -8px rgba(0, 0, 0, 0.48),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.24);
+  background: transparent;
+}
+
+:global([data-liquid-glass='true']) .settings-sidebar {
+  backdrop-filter: blur(var(--app-glass-blur, 26px)) saturate(var(--app-glass-sat, 195%));
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 26px)) saturate(var(--app-glass-sat, 195%));
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.45);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .settings-sidebar {
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.08);
+}
+
+:global([data-liquid-glass='true']) .card {
+  backdrop-filter: blur(18px) saturate(185%);
+  -webkit-backdrop-filter: blur(18px) saturate(185%);
+}
+
+:global([data-liquid-glass='true']) .settings-content {
+  background: transparent;
 }
 </style>

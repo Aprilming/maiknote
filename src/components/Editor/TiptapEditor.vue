@@ -3963,6 +3963,45 @@ defineExpose({
   box-shadow: var(--note-frame-ring, none);
 }
 
+/* 全应用液体玻璃：编辑区转为高通透晶莹玻璃纸面，让原生桌面磨玻璃透出，同时保留立体高光棱边 */
+:global([data-liquid-glass='true']) .tiptap-wrapper {
+  background:
+    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.42), transparent 44%),
+    radial-gradient(ellipse at 92% 100%, rgba(120, 175, 255, 0.18), transparent 50%),
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(232, 244, 255, 0.08) 52%,
+      rgba(220, 232, 255, 0.14) 100%
+    ),
+    color-mix(in srgb, var(--note-bg, #ffffff) var(--app-glass-editor-light, 24%), transparent);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
+    inset 1px 0 0 rgba(255, 255, 255, 0.56),
+    inset 0 -1px 0 rgba(100, 140, 210, 0.2),
+    0 8px 28px -10px rgba(30, 52, 94, 0.14),
+    0 0 0 1px rgba(120, 160, 225, 0.28);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .tiptap-wrapper {
+  background:
+    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.14), transparent 46%),
+    radial-gradient(ellipse at 92% 100%, rgba(100, 160, 255, 0.14), transparent 50%),
+    linear-gradient(
+      164deg,
+      rgba(255, 255, 255, 0.07) 0%,
+      rgba(24, 30, 44, 0.1) 50%,
+      rgba(16, 20, 32, 0.18) 100%
+    ),
+    color-mix(in srgb, var(--note-bg, #161820) var(--app-glass-editor-dark, 21%), transparent);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.28),
+    inset 1px 0 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 10px 32px -10px rgba(0, 0, 0, 0.48),
+    0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
 /* AI 结果预览面板 */
 .ai-preview {
   position: fixed;

@@ -78,14 +78,24 @@ const fileTreeStyle = computed(() => {
       style['--side-panel-bg'] = customBg
     }
   }
-  if (settingStore.settings.sidebarLiquidGlass) {
-    const k = Math.min(1, Math.max(0, (settingStore.settings.sidebarLiquidGlassIntensity ?? 60) / 100))
-    style['--glass-blur'] = `${Math.round(10 + k * 30)}px`
-    style['--glass-sat'] = `${Math.round(130 + k * 120)}%`
-    style['--glass-tint-light'] = `${Math.round(88 - k * 42)}%`
-    style['--glass-tint-dark'] = `${Math.round(78 - k * 44)}%`
-    style['--glass-sheen'] = (0.18 + k * 0.82).toFixed(2)
-    style['--glass-rim'] = (0.16 + k * 0.84).toFixed(2)
+  const glassOn = settingStore.settings.appLiquidGlass || settingStore.settings.sidebarLiquidGlass
+  if (glassOn) {
+    const isFullApp = settingStore.settings.appLiquidGlass
+    const rawIntensity = isFullApp
+      ? settingStore.settings.appLiquidGlassIntensity
+      : settingStore.settings.sidebarLiquidGlassIntensity
+    const k = Math.min(1, Math.max(0, (rawIntensity ?? 60) / 100))
+    style['--glass-blur'] = `${Math.round(12 + k * 30)}px`
+    style['--glass-sat'] = `${Math.round(145 + k * 135)}%`
+    // 全应用玻璃模式下侧栏同步更通透，与整窗玻璃质感浑然一体
+    style['--glass-tint-light'] = isFullApp
+      ? `${Math.round(48 - k * 38)}%`
+      : `${Math.round(88 - k * 42)}%`
+    style['--glass-tint-dark'] = isFullApp
+      ? `${Math.round(42 - k * 34)}%`
+      : `${Math.round(78 - k * 44)}%`
+    style['--glass-sheen'] = (0.28 + k * 0.72).toFixed(2)
+    style['--glass-rim'] = (0.3 + k * 0.7).toFixed(2)
   }
   return style
 })
@@ -94,8 +104,14 @@ const fileTreeStyle = computed(() => {
 
 const sidebarColorPopOpen = ref(false)
 const sidebarFollowNoteColor = computed(() => settingStore.settings.sidebarFollowNoteColor)
+const appLiquidGlass = computed(() => settingStore.settings.appLiquidGlass)
+const appLiquidGlassIntensity = computed(() => settingStore.settings.appLiquidGlassIntensity)
 const sidebarLiquidGlass = computed(() => settingStore.settings.sidebarLiquidGlass)
 const sidebarLiquidGlassIntensity = computed(() => settingStore.settings.sidebarLiquidGlassIntensity)
+const effectiveLiquidGlass = computed(() => appLiquidGlass.value || sidebarLiquidGlass.value)
+const effectiveLiquidGlassIntensity = computed(() =>
+  appLiquidGlass.value ? appLiquidGlassIntensity.value : sidebarLiquidGlassIntensity.value
+)
 const sidebarColorKey = computed<'sidebarColorDark' | 'sidebarColorLight'>(() =>
   isDark() ? 'sidebarColorDark' : 'sidebarColorLight'
 )
@@ -135,8 +151,16 @@ function toggleSidebarLiquidGlass() {
   settingStore.updateSettings('sidebarLiquidGlass', !settingStore.settings.sidebarLiquidGlass)
 }
 
-function setSidebarLiquidGlassIntensity(value: number) {
-  settingStore.updateSettings('sidebarLiquidGlassIntensity', value)
+function toggleAppLiquidGlass() {
+  settingStore.updateSettings('appLiquidGlass', !settingStore.settings.appLiquidGlass)
+}
+
+function setEffectiveLiquidGlassIntensity(value: number) {
+  if (settingStore.settings.appLiquidGlass) {
+    settingStore.updateSettings('appLiquidGlassIntensity', value)
+  } else {
+    settingStore.updateSettings('sidebarLiquidGlassIntensity', value)
+  }
 }
 
 const appThemeMode = computed(() => settingStore.settings.theme)
@@ -1347,14 +1371,14 @@ onBeforeUnmount(() => {
       resizing,
       'under-titlebar': titleBarAlwaysVisible,
       'is-cascading': sidebarCascade,
-      'is-liquid-glass': sidebarLiquidGlass,
+      'is-liquid-glass': effectiveLiquidGlass,
       'is-dark': isDark(),
     }"
     :style="fileTreeStyle"
     @contextmenu.prevent
   >
     <!-- iOS Liquid Glass 独立光学背景层：避免给 .file-tree 自身加 backdrop-filter / overflow:hidden 导致内部 fixed 弹层被裁切 -->
-    <div v-if="sidebarLiquidGlass" class="sidebar-liquid-glass-bg" aria-hidden="true"></div>
+    <div v-if="effectiveLiquidGlass" class="sidebar-liquid-glass-bg" aria-hidden="true"></div>
     <div v-if="sidebarCascade" class="sidebar-sheen" aria-hidden="true"></div>
     <header class="tree-head">
       <NoteLogo
@@ -1678,7 +1702,9 @@ onBeforeUnmount(() => {
                 ? $t('fileTree.sidebarFollowNoteShort')
                 : (currentSidebarColor
                   ? currentSidebarColor.toUpperCase()
-                  : (sidebarLiquidGlass ? $t('fileTree.sidebarLiquidGlassShort') : $t('colorPicker.default')))
+                  : (appLiquidGlass
+                    ? $t('fileTree.appLiquidGlassShort')
+                    : (sidebarLiquidGlass ? $t('fileTree.sidebarLiquidGlassShort') : $t('colorPicker.default'))))
             }}
           </span>
           <button
@@ -1741,6 +1767,21 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="sidebar-follow-row sidebar-glass-row"
+          :class="{ active: appLiquidGlass }"
+          type="button"
+          role="switch"
+          :aria-checked="appLiquidGlass"
+          @click="toggleAppLiquidGlass"
+        >
+          <i class="i-mdi-creation"></i>
+          <span class="sidebar-follow-label">{{ $t('fileTree.appLiquidGlass') }}</span>
+          <span class="sidebar-follow-switch" :class="{ on: appLiquidGlass }">
+            <span class="sidebar-follow-knob"></span>
+          </span>
+        </button>
+        <button
+          v-if="!appLiquidGlass"
+          class="sidebar-follow-row sidebar-glass-row"
           :class="{ active: sidebarLiquidGlass }"
           type="button"
           role="switch"
@@ -1753,7 +1794,7 @@ onBeforeUnmount(() => {
             <span class="sidebar-follow-knob"></span>
           </span>
         </button>
-        <div v-if="sidebarLiquidGlass" class="sidebar-glass-slider-row">
+        <div v-if="effectiveLiquidGlass" class="sidebar-glass-slider-row">
           <span class="sidebar-glass-slider-label">{{ $t('fileTree.sidebarLiquidGlassIntensity') }}</span>
           <input
             class="sidebar-glass-slider"
@@ -1761,10 +1802,10 @@ onBeforeUnmount(() => {
             min="0"
             max="100"
             step="1"
-            :value="sidebarLiquidGlassIntensity"
-            @input="setSidebarLiquidGlassIntensity(Number(($event.target as HTMLInputElement).value))"
+            :value="effectiveLiquidGlassIntensity"
+            @input="setEffectiveLiquidGlassIntensity(Number(($event.target as HTMLInputElement).value))"
           />
-          <span class="sidebar-glass-slider-val">{{ sidebarLiquidGlassIntensity }}%</span>
+          <span class="sidebar-glass-slider-val">{{ effectiveLiquidGlassIntensity }}%</span>
         </div>
         <div class="sidebar-color-grid">
           <button
@@ -1831,9 +1872,9 @@ onBeforeUnmount(() => {
         >
           <i class="i-mdi-palette-outline"></i>
           <span
-            v-if="sidebarFollowNoteColor || currentSidebarColor || sidebarLiquidGlass"
+            v-if="sidebarFollowNoteColor || currentSidebarColor || effectiveLiquidGlass"
             class="sidebar-color-dot"
-            :class="{ 'is-glass': sidebarLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor }"
+            :class="{ 'is-glass': effectiveLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor }"
             :style="sidebarLiquidGlass && !sidebarFollowNoteColor && !currentSidebarColor
               ? undefined
               : { background: sidebarFollowNoteColor ? 'var(--note-panel)' : currentSidebarColor }"

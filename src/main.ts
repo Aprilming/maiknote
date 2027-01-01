@@ -7,6 +7,7 @@ import DesktopNote from "./components/Desktop/DesktopNote.vue";
 import i18n from "./i18n";
 import "uno.css";
 import "./styles/base.css";
+import "./styles/liquidGlass.css";
 import { initTheme } from "./composables/useTheme";
 
 // 同一份前端产物被多个窗口复用，按窗口 label 挂不同的根组件：

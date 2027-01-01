@@ -1,0 +1,99 @@
+/* ================================================================
+   Full-App Liquid Glass（全应用液体玻璃）全局光学令牌与公共弹层皮肤
+   由 App.vue 根据 appLiquidGlass / appLiquidGlassIntensity 在 :root 上
+   挂 data-liquid-glass="true" 并注入动态强度变量：
+     --app-glass-blur / --app-glass-sat
+     --app-glass-tint-light / --app-glass-tint-dark
+     --app-glass-editor-light / --app-glass-editor-dark
+     --app-glass-card-light / --app-glass-card-dark
+     --app-glass-sheen / --app-glass-rim
+   ================================================================ */
+
+:root[data-liquid-glass="true"] {
+  --color-popup-bg: rgba(255, 255, 255, 0.72);
+  --color-popup-border: rgba(110, 145, 200, 0.28);
+  --color-popup-hover: rgba(110, 145, 200, 0.12);
+  --color-border: rgba(110, 145, 200, 0.22);
+}
+
+:root[data-theme="dark"][data-liquid-glass="true"] {
+  --color-popup-bg: rgba(34, 38, 48, 0.72);
+  --color-popup-border: rgba(255, 255, 255, 0.15);
+  --color-popup-hover: rgba(255, 255, 255, 0.1);
+  --color-border: rgba(255, 255, 255, 0.11);
+}
+
+/* ---- 通用确认框 / 隐私弹窗 / 教程弹窗 / 版本历史 / 工作空间迁移弹窗 ---- */
+:root[data-liquid-glass="true"] .confirm-box,
+:root[data-liquid-glass="true"] .vh-dialog,
+:root[data-liquid-glass="true"] .wt-dialog,
+:root[data-liquid-glass="true"] .guide-dialog,
+:root[data-liquid-glass="true"] .privacy-card,
+:root[data-liquid-glass="true"] .assistant-modal {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.8),
+    rgba(238, 245, 255, 0.68)
+  ) !important;
+  border-color: rgba(110, 145, 200, 0.3) !important;
+  backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 200%)) !important;
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 200%)) !important;
+  box-shadow:
+    0 20px 48px -10px rgba(24, 46, 86, 0.22),
+    0 4px 16px -4px rgba(24, 46, 86, 0.1),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 1px 0 0 rgba(255, 255, 255, 0.6) !important;
+}
+
+:root[data-theme="dark"][data-liquid-glass="true"] .confirm-box,
+:root[data-theme="dark"][data-liquid-glass="true"] .vh-dialog,
+:root[data-theme="dark"][data-liquid-glass="true"] .wt-dialog,
+:root[data-theme="dark"][data-liquid-glass="true"] .guide-dialog,
+:root[data-theme="dark"][data-liquid-glass="true"] .privacy-card,
+:root[data-theme="dark"][data-liquid-glass="true"] .assistant-modal {
+  background: linear-gradient(
+    170deg,
+    rgba(40, 44, 56, 0.78),
+    rgba(22, 24, 32, 0.7)
+  ) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  box-shadow:
+    0 20px 52px -8px rgba(0, 0, 0, 0.6),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.4) !important;
+}
+
+/* ---- 编辑器悬浮气泡菜单 / 斜杠菜单 / 笔记选择器 / 块操作菜单 ---- */
+:root[data-liquid-glass="true"] .bubble-menu,
+:root[data-liquid-glass="true"] .slash-menu,
+:root[data-liquid-glass="true"] .note-picker,
+:root[data-liquid-glass="true"] .block-menu-popover,
+:root[data-liquid-glass="true"] .ai-preview {
+  background: linear-gradient(
+    165deg,
+    rgba(255, 255, 255, 0.8),
+    rgba(236, 244, 255, 0.68)
+  ) !important;
+  border-color: rgba(110, 145, 200, 0.3) !important;
+  backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 200%)) !important;
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 200%)) !important;
+  box-shadow:
+    0 16px 38px -8px rgba(30, 52, 94, 0.2),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.95) !important;
+}
+
+:root[data-theme="dark"][data-liquid-glass="true"] .bubble-menu,
+:root[data-theme="dark"][data-liquid-glass="true"] .slash-menu,
+:root[data-theme="dark"][data-liquid-glass="true"] .note-picker,
+:root[data-theme="dark"][data-liquid-glass="true"] .block-menu-popover,
+:root[data-theme="dark"][data-liquid-glass="true"] .ai-preview {
+  background: linear-gradient(
+    170deg,
+    rgba(38, 42, 54, 0.78),
+    rgba(22, 25, 34, 0.7)
+  ) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  box-shadow:
+    0 16px 40px -8px rgba(0, 0, 0, 0.58),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
+}

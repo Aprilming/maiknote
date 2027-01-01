@@ -1351,6 +1351,42 @@ function handleToggleSourceMode() {
   background: var(--color-surface) !important;
 }
 
+:global([data-liquid-glass='true']) .source-textarea {
+  background:
+    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.42), transparent 44%),
+    radial-gradient(ellipse at 92% 100%, rgba(120, 175, 255, 0.18), transparent 50%),
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(232, 244, 255, 0.08) 52%,
+      rgba(220, 232, 255, 0.14) 100%
+    ),
+    color-mix(in srgb, var(--note-bg, #ffffff) var(--app-glass-editor-light, 24%), transparent) !important;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.94),
+    inset 1px 0 0 rgba(255, 255, 255, 0.56),
+    inset 0 -1px 0 rgba(100, 140, 210, 0.2),
+    0 0 0 1px rgba(120, 160, 225, 0.28);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .source-textarea {
+  background:
+    radial-gradient(ellipse at 10% 0%, rgba(255, 255, 255, 0.14), transparent 46%),
+    radial-gradient(ellipse at 92% 100%, rgba(100, 160, 255, 0.14), transparent 50%),
+    linear-gradient(
+      164deg,
+      rgba(255, 255, 255, 0.07) 0%,
+      rgba(24, 30, 44, 0.1) 50%,
+      rgba(16, 20, 32, 0.18) 100%
+    ),
+    color-mix(in srgb, var(--note-bg, #161820) var(--app-glass-editor-dark, 21%), transparent) !important;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.28),
+    inset 1px 0 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
 /* 反向链接面板：钉在内容下方，展开时自己滚动，不挤压正文 */
 .backlinks-panel {
   flex-shrink: 0;
@@ -1889,6 +1925,53 @@ function handleToggleSourceMode() {
   -webkit-backdrop-filter: blur(10px);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* 全应用液体玻璃：底部悬浮胶囊与控件统一呈现晶莹玻璃质感 */
+:global([data-liquid-glass='true']) .nav-hint,
+:global([data-liquid-glass='true']) .note-indicator,
+:global([data-liquid-glass='true']) .lock-button,
+:global([data-liquid-glass='true']) .source-mode-button,
+:global([data-liquid-glass='true']) .file-path-bar,
+:global([data-liquid-glass='true']) .word-count,
+:global([data-liquid-glass='true']) .search-toggle-btn,
+:global([data-liquid-glass='true']) .color-btn,
+:global([data-liquid-glass='true']) .search-bar {
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.76), rgba(235, 244, 255, 0.54));
+  border: 1px solid rgba(110, 145, 200, 0.26);
+  box-shadow:
+    0 4px 14px -3px rgba(30, 52, 94, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(20px) saturate(195%);
+  -webkit-backdrop-filter: blur(20px) saturate(195%);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .nav-hint,
+:global([data-theme='dark'][data-liquid-glass='true']) .note-indicator,
+:global([data-theme='dark'][data-liquid-glass='true']) .lock-button,
+:global([data-theme='dark'][data-liquid-glass='true']) .source-mode-button,
+:global([data-theme='dark'][data-liquid-glass='true']) .file-path-bar,
+:global([data-theme='dark'][data-liquid-glass='true']) .word-count,
+:global([data-theme='dark'][data-liquid-glass='true']) .search-toggle-btn,
+:global([data-theme='dark'][data-liquid-glass='true']) .color-btn,
+:global([data-theme='dark'][data-liquid-glass='true']) .search-bar {
+  background: linear-gradient(170deg, rgba(44, 48, 62, 0.7), rgba(24, 28, 38, 0.56));
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 4px 16px -3px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+:global([data-liquid-glass='true']) .backlinks-panel {
+  background: color-mix(in srgb, rgba(255, 255, 255, 0.52) 70%, transparent);
+  border-top-color: rgba(110, 145, 200, 0.22);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .backlinks-panel {
+  background: color-mix(in srgb, rgba(24, 28, 38, 0.5) 70%, transparent);
+  border-top-color: rgba(255, 255, 255, 0.11);
 }
 
 .search-input {

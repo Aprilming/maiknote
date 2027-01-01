@@ -204,6 +204,8 @@ export interface AppSettings {
   sidebarFollowNoteColor: boolean // 侧边栏背景色是否跟随当前笔记背景色
   sidebarLiquidGlass: boolean // 侧边栏是否启用类似 iOS Liquid Glass 的液体玻璃质感
   sidebarLiquidGlassIntensity: number // 液体玻璃强度（0–100）
+  appLiquidGlass: boolean // 全应用是否启用类似 iOS / macOS Liquid Glass 的液体玻璃质感
+  appLiquidGlassIntensity: number // 全应用液体玻璃强度（0–100）
   noteLogoStyle: NoteLogoStyle // 笔记 Logo 风格：standard=标准圆角方块 / meego=MeeGo·N9 拟物
   noteLogoVariant: string // 笔记 Logo 配色预设 id
   ipApiUrl: string // IP 助手的出口 IP 查询地址，留空即用默认
@@ -274,6 +276,8 @@ export const useSettingStore = defineStore('setting', () => {
     sidebarFollowNoteColor: false,
     sidebarLiquidGlass: false,
     sidebarLiquidGlassIntensity: 60,
+    appLiquidGlass: false,
+    appLiquidGlassIntensity: 60,
     noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
     noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
     ipApiUrl: DEFAULT_IP_API_URL,
@@ -352,6 +356,8 @@ export const useSettingStore = defineStore('setting', () => {
       : key === 'sidebarFollowNoteColor' ? Boolean(value)
       : key === 'sidebarLiquidGlass' ? Boolean(value)
       : key === 'sidebarLiquidGlassIntensity' ? clampLiquidGlassIntensity(value)
+      : key === 'appLiquidGlass' ? Boolean(value)
+      : key === 'appLiquidGlassIntensity' ? clampLiquidGlassIntensity(value)
       : key === 'updateCheckFrequency' ? normalizeUpdateCheckFrequency(value)
       : key === 'ipApiUrl' ? String(value ?? '').trim()
       : key === 'noteLogoStyle' ? normalizeNoteLogoStyle(value)
@@ -411,6 +417,10 @@ export const useSettingStore = defineStore('setting', () => {
           sidebarLiquidGlass: Boolean(parsed.sidebarLiquidGlass ?? settings.value.sidebarLiquidGlass),
           sidebarLiquidGlassIntensity: clampLiquidGlassIntensity(
             parsed.sidebarLiquidGlassIntensity ?? settings.value.sidebarLiquidGlassIntensity,
+          ),
+          appLiquidGlass: Boolean(parsed.appLiquidGlass ?? settings.value.appLiquidGlass),
+          appLiquidGlassIntensity: clampLiquidGlassIntensity(
+            parsed.appLiquidGlassIntensity ?? settings.value.appLiquidGlassIntensity,
           ),
           updateCheckFrequency: normalizeUpdateCheckFrequency(parsed.updateCheckFrequency ?? settings.value.updateCheckFrequency),
           noteLogoStyle: normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
@@ -516,6 +526,8 @@ export const useSettingStore = defineStore('setting', () => {
       sidebarFollowNoteColor: false,
       sidebarLiquidGlass: false,
       sidebarLiquidGlassIntensity: 60,
+      appLiquidGlass: false,
+      appLiquidGlassIntensity: 60,
       noteLogoStyle: DEFAULT_NOTE_LOGO_STYLE,
       noteLogoVariant: DEFAULT_NOTE_LOGO_VARIANT,
       ipApiUrl: DEFAULT_IP_API_URL,

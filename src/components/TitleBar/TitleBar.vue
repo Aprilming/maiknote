@@ -579,4 +579,57 @@ onUnmounted(() => {
 .action-btn i {
   font-size: 18px;
 }
+
+/* 全应用液体玻璃：悬浮标题栏升级为曲面高光 + 棱镜描边玻璃条 */
+:global([data-liquid-glass='true']) .title-bar {
+  position: relative;
+  background: linear-gradient(
+    168deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(235, 244, 255, 0.48) 55%,
+    rgba(226, 236, 255, 0.52) 100%
+  );
+  border-color: rgba(110, 145, 200, 0.3);
+  backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 204%)) brightness(1.03);
+  -webkit-backdrop-filter: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 204%)) brightness(1.03);
+  box-shadow:
+    0 12px 30px -8px rgba(30, 52, 94, 0.18),
+    0 2px 8px -2px rgba(30, 52, 94, 0.08),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(100, 130, 180, 0.16);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .title-bar {
+  background: linear-gradient(
+    172deg,
+    rgba(44, 48, 60, 0.68) 0%,
+    rgba(24, 27, 36, 0.54) 60%,
+    rgba(18, 20, 28, 0.62) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.15);
+  box-shadow:
+    0 12px 32px -8px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+}
+
+:global([data-liquid-glass='true']) .title-bar .action-btn:hover {
+  background: rgba(255, 255, 255, 0.56);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .title-bar .action-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+:global([data-liquid-glass='true']) .title-bar .search-input {
+  background: rgba(255, 255, 255, 0.55);
+  border-color: rgba(110, 145, 200, 0.28);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .title-bar .search-input {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+}
 </style>

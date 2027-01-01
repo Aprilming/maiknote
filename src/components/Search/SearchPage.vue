@@ -563,4 +563,38 @@ onUnmounted(() => {
   padding: 0 1px;
   border-radius: 2px;
 }
+
+/* 全应用液体玻璃：搜索页降低实色雾层，直接透出整窗原生 vibrancy 与棱镜折射 */
+:global([data-liquid-glass='true']) .search-page {
+  --sp-mesh:
+    radial-gradient(70% 60% at 8% -8%, rgba(120, 160, 255, 0.22) 0%, transparent 72%),
+    radial-gradient(65% 60% at 92% 2%, rgba(204, 148, 242, 0.18) 0%, transparent 70%),
+    radial-gradient(85% 70% at 50% 112%, rgba(104, 204, 176, 0.18) 0%, transparent 70%);
+  --sp-panel-strong: rgba(255, 255, 255, 0.62);
+  --sp-border: rgba(110, 145, 200, 0.3);
+  --sp-row-hover: rgba(255, 255, 255, 0.42);
+  --sp-blur: blur(var(--app-glass-blur, 28px)) saturate(var(--app-glass-sat, 205%));
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .search-page {
+  --sp-mesh:
+    radial-gradient(70% 60% at 10% -5%, rgba(58, 104, 220, 0.2) 0%, transparent 72%),
+    radial-gradient(65% 60% at 90% 5%, rgba(146, 84, 206, 0.16) 0%, transparent 70%),
+    radial-gradient(80% 65% at 50% 110%, rgba(36, 148, 128, 0.14) 0%, transparent 70%);
+  --sp-panel-strong: rgba(34, 38, 48, 0.56);
+  --sp-border: rgba(255, 255, 255, 0.16);
+  --sp-row-hover: rgba(255, 255, 255, 0.09);
+}
+
+:global([data-liquid-glass='true']) .search-bar {
+  box-shadow:
+    0 12px 30px -8px rgba(30, 52, 94, 0.16),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.94);
+}
+
+:global([data-theme='dark'][data-liquid-glass='true']) .search-bar {
+  box-shadow:
+    0 12px 32px -8px rgba(0, 0, 0, 0.5),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
 </style>
