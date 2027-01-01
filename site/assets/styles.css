@@ -245,7 +245,7 @@ h1 {
 }
 
 .hero-shot { max-width: 940px; }
-.hero-shot img { width: 100%; height: auto; aspect-ratio: 2070 / 1356; }
+.hero-shot img { width: 100%; height: auto; aspect-ratio: 2348 / 1546; }
 
 .titlebar {
   display: flex;
@@ -390,7 +390,7 @@ h2 {
   display: block;
   width: 100%;
   height: auto;
-  aspect-ratio: 2070 / 1356;      /* 锁死原始比例，任何环境都不会被拉伸 */
+  aspect-ratio: 2348 / 1546;      /* 锁死原始比例，任何环境都不会被拉伸 */
 }
 
 .shot-card.is-lead { grid-column: 1 / -1; }

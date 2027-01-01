@@ -2,7 +2,6 @@
 # 只需要替换 PORT；其余 $ 变量保持原样
 server {
     listen       ${PORT};
-    listen       [::]:${PORT};
     server_name  _;
 
     root   /usr/share/nginx/html;

@@ -4,8 +4,8 @@
 FROM nginx:1.27-alpine
 
 # 只拷真正需要发布的文件，避免把 Dockerfile / README 一起塞进 web 根目录
-COPY index.html /usr/share/nginx/html/
-COPY assets     /usr/share/nginx/html/assets
+COPY index.html guide.html /usr/share/nginx/html/
+COPY assets                /usr/share/nginx/html/assets
 
 # 端口模板：平台注入 PORT 时监听该端口，未注入时默认 80
 COPY deploy/nginx.conf.template /etc/nginx/templates/default.conf.template

@@ -281,12 +281,9 @@ async function purgeTrashed(note: Note) {
 async function emptyTrashAll() {
   const count = noteStore.trashedNotes.length
   if (!count) return
-  const word = t('trash.emptyConfirmWord')
   const confirmed = await confirmAction({
     message: t('trash.emptyConfirm', { count }),
-    confirmText: t('trash.empty'),
-    requireText: word,
-    requirePlaceholder: t('trash.emptyConfirmPlaceholder', { word })
+    confirmText: t('trash.empty')
   })
   if (!confirmed) return
   closeTrashPreview()
