@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { useNoteStore } from '@/stores/noteStore'
 import { useDirectoryStore } from '@/stores/directoryStore'
 import { useSettingStore } from '@/stores/settingStore'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useI18n } from 'vue-i18n'
 import {
   runSearchAgent,
@@ -17,6 +18,8 @@ import {
 import { createPreviewMarkdown } from '@/utils/markdownTasks'
 import { sanitizeHtml } from '@/utils/sanitizeHtml'
 import { copyText } from '@/utils/clipboard'
+import { directoryRelPath } from '@/utils/notePath'
+import type { Note } from '@/types/note'
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -25,13 +28,38 @@ const emit = defineEmits<{
 const noteStore = useNoteStore()
 const directoryStore = useDirectoryStore()
 const settingStore = useSettingStore()
+const workspaceStore = useWorkspaceStore()
 const { t, locale } = useI18n()
 
 const searchInput = ref<HTMLInputElement | null>(null)
 const followUpInput = ref<HTMLTextAreaElement | null>(null)
 const listRef = ref<HTMLDivElement | null>(null)
+const splitContainerRef = ref<HTMLDivElement | null>(null)
+const resultsPaneRef = ref<HTMLDivElement | null>(null)
+const previewBodyRef = ref<HTMLDivElement | null>(null)
 const localQuery = ref('')
 const activeIndex = ref(0)
+
+// ---- PyCharm 风格搜索选项 & 预览状态 ----
+const matchCase = ref(false)
+const wholeWord = ref(false)
+const useRegex = ref(false)
+const previewMode = ref<'rendered' | 'source'>(
+  localStorage.getItem('search.previewMode') === 'source' ? 'source' : 'rendered'
+)
+const currentMatchIdx = ref(0)
+
+function loadSplitRatio(): number {
+  const saved = Number(localStorage.getItem('search.splitRatio'))
+  if (Number.isFinite(saved) && saved >= 0.18 && saved <= 0.72) return saved
+  return 0.38
+}
+const splitRatio = ref(loadSplitRatio())
+const isResizingSplit = ref(false)
+
+watch(previewMode, (mode) => {
+  localStorage.setItem('search.previewMode', mode)
+})
 
 // ---- AI Agent 连续对话状态 ----
 type WebTurnStatus = 'thinking' | 'tool' | 'streaming' | 'done' | 'error'
@@ -110,22 +138,146 @@ function renderTurnHtml(turn: WebChatTurn): string {
   return html
 }
 
-/** 只有一个范围：全部未删除的笔记，按修改时间倒序 */
-const searchResults = computed(() => {
-  const q = localQuery.value.trim().toLowerCase()
-  let results = noteStore.activeNotes
+interface SearchResultItem {
+  note: Note
+  matchCount: number
+  firstMatchLine: number // 1-based line number in content, 0 if matched only in title
+  snippet: string
+  matchedInTitle: boolean
+}
 
-  // 空查询时列表不渲染，这里不必计算
-  if (q) {
-    results = results.filter(n => searchableText(n).includes(q))
+const MAX_HITS_PER_NOTE = 500
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const compiledSearch = computed<{ regex: RegExp | null; error: string }>(() => {
+  const q = localQuery.value.trim()
+  if (!q) return { regex: null, error: '' }
+  const flags = matchCase.value ? 'g' : 'gi'
+  try {
+    let pattern = useRegex.value ? q : escapeRegExp(q)
+    if (wholeWord.value) {
+      const startWord = /^\w/.test(q)
+      const endWord = /\w$/.test(q)
+      if (startWord) pattern = `\\b${pattern}`
+      if (endWord) pattern = `${pattern}\\b`
+    }
+    return { regex: new RegExp(pattern, flags), error: '' }
+  } catch {
+    return { regex: null, error: t('search.invalidRegex') }
   }
-
-  return [...results].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100)
 })
 
-const emptyText = computed(() =>
-  isSearching.value ? t('search.noMatch') : t('search.emptyNotes')
+function extractSnippetAround(line: string, matchStart: number, matchLen: number): string {
+  const trimmedStart = line.length - line.trimStart().length
+  const trimmed = line.trim()
+  const maxLen = 110
+  if (trimmed.length <= maxLen) return trimmed
+
+  const relStart = Math.max(0, matchStart - trimmedStart)
+  const before = 34
+  const start = Math.max(0, relStart - before)
+  const end = Math.min(trimmed.length, Math.max(start + maxLen, relStart + matchLen + 30))
+  const prefix = start > 0 ? '…' : ''
+  const suffix = end < trimmed.length ? '…' : ''
+  return `${prefix}${trimmed.slice(start, end)}${suffix}`
+}
+
+/** 扫描单篇笔记：标题与正文逐行匹配，记录首个命中行号、上下文摘要与总命中次数 */
+function matchNote(note: Note, baseRegex: RegExp): SearchResultItem | null {
+  const re = new RegExp(baseRegex.source, baseRegex.flags)
+  let matchCount = 0
+  let firstMatchLine = 0
+  let snippet = ''
+  let matchedInTitle = false
+
+  const title = note.title || ''
+  if (title) {
+    re.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = re.exec(title)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex++
+        continue
+      }
+      matchedInTitle = true
+      matchCount++
+      if (matchCount >= MAX_HITS_PER_NOTE) break
+    }
+  }
+
+  const content = note.content || ''
+  if (content) {
+    const lines = content.split('\n')
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (!line) continue
+      re.lastIndex = 0
+      let m: RegExpExecArray | null
+      while ((m = re.exec(line)) !== null) {
+        if (m[0].length === 0) {
+          re.lastIndex++
+          continue
+        }
+        if (firstMatchLine === 0) {
+          firstMatchLine = i + 1
+          snippet = extractSnippetAround(line, m.index, m[0].length)
+        }
+        matchCount++
+        if (matchCount >= MAX_HITS_PER_NOTE) break
+      }
+      if (matchCount >= MAX_HITS_PER_NOTE) break
+    }
+  }
+
+  if (matchCount === 0) return null
+
+  if (!snippet) {
+    const bodyPreview = getPreview(content)
+    snippet = bodyPreview && bodyPreview !== title.trim() ? bodyPreview : ''
+  }
+
+  return {
+    note,
+    matchCount,
+    firstMatchLine,
+    snippet,
+    matchedInTitle,
+  }
+}
+
+/** 只有一个范围：全部未删除的笔记，按修改时间倒序 */
+const searchResults = computed<SearchResultItem[]>(() => {
+  const { regex } = compiledSearch.value
+  if (!regex) return []
+
+  const matched: SearchResultItem[] = []
+  for (const note of noteStore.activeNotes) {
+    const item = matchNote(note, regex)
+    if (item) matched.push(item)
+  }
+
+  return matched
+    .sort((a, b) => b.note.updatedAt - a.note.updatedAt)
+    .slice(0, 100)
+})
+
+const showSplitResults = computed(
+  () => isSearching.value && !showHistoryPanel.value && !showWebAnswer.value && searchResults.value.length > 0
 )
+
+const activeResult = computed<SearchResultItem | null>(
+  () => searchResults.value[activeIndex.value] ?? searchResults.value[0] ?? null
+)
+
+const activeNote = computed<Note | null>(() => activeResult.value?.note ?? null)
+
+const emptyText = computed(() => {
+  if (compiledSearch.value.error) return compiledSearch.value.error
+  return isSearching.value ? t('search.noMatch') : t('search.emptyNotes')
+})
 
 // ---- 工具函数 ----
 
@@ -142,7 +294,7 @@ function formatDate(ts: number): string {
   })
 }
 
-/** 去掉语法噪音，只留可读文字；预览与搜索共用同一份口径 */
+/** 去掉语法噪音，只留可读文字 */
 function plainText(md: string): string {
   return md
     .replace(/```[\s\S]*?```/g, ' ') // 代码块
@@ -157,55 +309,218 @@ function plainText(md: string): string {
     .trim()
 }
 
-/** 搜索用文本：标题 + 正文，带缓存（note 内容变化时按 updatedAt 失效） */
-const searchTextCache = new Map<string, string>()
-
-function searchableText(note: { id: string; title: string; content: string; updatedAt: number }): string {
-  const key = `${note.id}@${note.updatedAt}`
-  const cached = searchTextCache.get(key)
-  if (cached !== undefined) return cached
-
-  if (searchTextCache.size > 400) searchTextCache.clear()
-  const value = `${note.title} ${plainText(note.content)}`.toLowerCase()
-  searchTextCache.set(key, value)
-  return value
-}
-
 function getPreview(s: string): string {
   return plainText(s).substring(0, 120)
 }
 
-/** 正文开头就是标题时不再重复展示预览 */
-function isSameAsTitle(note: { title: string; content: string }): boolean {
-  const title = note.title.trim()
-  const body = getPreview(note.content)
-  return !body || body === title
-}
-
-function dirNameOf(note: { directoryId?: string | null }): string {
+function dirPathOf(note: { directoryId?: string | null }): string {
   if (!note.directoryId) return t('dirTree.rootDir')
-  return directoryStore.getDirectory(note.directoryId)?.name ?? t('dirTree.rootDir')
+  return directoryRelPath(directoryStore.directories, note.directoryId)
+    ?? directoryStore.getDirectory(note.directoryId)?.name
+    ?? t('dirTree.rootDir')
 }
 
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
 }
 
-function highlightKeyword(text: string, kw: string): string {
-  if (!kw) return escapeHtml(text)
-  // 先转义再拼 <mark>：笔记正文里的 <img onerror> 不能因为命中关键词就被浏览器执行
-  const escaped = escapeHtml(text)
-  const escapedKw = escapeHtml(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return escaped.replace(new RegExp(`(${escapedKw})`, 'gi'), '<mark>$1</mark>')
+function highlightWithRegex(text: string, baseRegex: RegExp | null, startHitIdx?: { value: number }): string {
+  if (!text) return ''
+  if (!baseRegex) return escapeHtml(text)
+  const re = new RegExp(baseRegex.source, baseRegex.flags)
+  let result = ''
+  let lastIdx = 0
+  let m: RegExpExecArray | null
+  let safety = 0
+  while ((m = re.exec(text)) !== null && safety < MAX_HITS_PER_NOTE) {
+    if (m[0].length === 0) {
+      re.lastIndex++
+      continue
+    }
+    result += escapeHtml(text.slice(lastIdx, m.index))
+    const hitAttr = startHitIdx ? ` class="sp-hit" data-hit-idx="${startHitIdx.value++}"` : ''
+    result += `<mark${hitAttr}>${escapeHtml(m[0])}</mark>`
+    lastIdx = m.index + m[0].length
+    safety++
+  }
+  result += escapeHtml(text.slice(lastIdx))
+  return result
+}
+
+function highlightSnippet(text: string): string {
+  return highlightWithRegex(text, compiledSearch.value.regex)
+}
+
+/** 对清洗后的 HTML 做文本节点级高亮，避免破坏标签属性或 URL */
+function highlightHtmlMatches(cleanHtml: string, baseRegex: RegExp | null): { html: string; count: number } {
+  if (!cleanHtml || !baseRegex) return { html: cleanHtml, count: 0 }
+  const doc = new DOMParser().parseFromString(`<body>${cleanHtml}</body>`, 'text/html')
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+  const textNodes: Text[] = []
+  let node = walker.nextNode()
+  while (node) {
+    const parentEl = node.parentElement
+    if (parentEl && !parentEl.closest('.md-code-copy') && node.nodeValue) {
+      textNodes.push(node as Text)
+    }
+    node = walker.nextNode()
+  }
+
+  let hitIndex = 0
+  const re = new RegExp(baseRegex.source, baseRegex.flags)
+
+  for (const textNode of textNodes) {
+    const val = textNode.nodeValue || ''
+    re.lastIndex = 0
+    const matches: Array<{ start: number; end: number }> = []
+    let m: RegExpExecArray | null
+    while ((m = re.exec(val)) !== null && hitIndex + matches.length < MAX_HITS_PER_NOTE) {
+      if (m[0].length === 0) {
+        re.lastIndex++
+        continue
+      }
+      matches.push({ start: m.index, end: m.index + m[0].length })
+    }
+    if (matches.length === 0) continue
+
+    const frag = doc.createDocumentFragment()
+    let cursor = 0
+    for (const seg of matches) {
+      if (seg.start > cursor) {
+        frag.appendChild(doc.createTextNode(val.slice(cursor, seg.start)))
+      }
+      const mark = doc.createElement('mark')
+      mark.className = 'sp-hit'
+      mark.setAttribute('data-hit-idx', String(hitIndex++))
+      mark.textContent = val.slice(seg.start, seg.end)
+      frag.appendChild(mark)
+      cursor = seg.end
+    }
+    if (cursor < val.length) {
+      frag.appendChild(doc.createTextNode(val.slice(cursor)))
+    }
+    textNode.parentNode?.replaceChild(frag, textNode)
+    if (hitIndex >= MAX_HITS_PER_NOTE) break
+  }
+
+  return { html: doc.body.innerHTML, count: hitIndex }
+}
+
+interface SourcePreviewLine {
+  lineNo: number
+  html: string
+  hasMatch: boolean
+}
+
+const renderedPreviewData = computed<{ html: string; count: number }>(() => {
+  const note = activeNote.value
+  if (!note || previewMode.value !== 'rendered') return { html: '', count: 0 }
+  const content = note.content || ''
+  if (!content.trim()) return { html: '', count: 0 }
+  const rawHtml = previewMd.render(content, {
+    imageBasePath: workspaceStore.current?.path || '',
+  })
+  const cleanHtml = sanitizeHtml(rawHtml)
+  return highlightHtmlMatches(cleanHtml, compiledSearch.value.regex)
+})
+
+const sourcePreviewData = computed<{ lines: SourcePreviewLine[]; count: number }>(() => {
+  const note = activeNote.value
+  if (!note || previewMode.value !== 'source') return { lines: [], count: 0 }
+  const content = note.content || ''
+  if (!content) return { lines: [], count: 0 }
+  const rawLines = content.split('\n')
+  const hitCounter = { value: 0 }
+  const regex = compiledSearch.value.regex
+  const lines: SourcePreviewLine[] = rawLines.map((line, i) => {
+    const before = hitCounter.value
+    const html = line ? highlightWithRegex(line, regex, hitCounter) : '&nbsp;'
+    return {
+      lineNo: i + 1,
+      html,
+      hasMatch: hitCounter.value > before,
+    }
+  })
+  return { lines, count: hitCounter.value }
+})
+
+const previewMatchCount = computed(() =>
+  previewMode.value === 'rendered'
+    ? renderedPreviewData.value.count
+    : sourcePreviewData.value.count
+)
+
+function focusPreviewHit(behavior: ScrollBehavior = 'instant') {
+  nextTick(() => {
+    const container = previewBodyRef.value
+    if (!container) return
+    container.querySelectorAll('.sp-hit.is-current').forEach(el => el.classList.remove('is-current'))
+    container.querySelectorAll('.source-line.is-current-line').forEach(el => el.classList.remove('is-current-line'))
+    if (previewMatchCount.value === 0) {
+      container.scrollTop = 0
+      return
+    }
+    const idx = Math.min(Math.max(0, currentMatchIdx.value), previewMatchCount.value - 1)
+    const target = container.querySelector(`.sp-hit[data-hit-idx="${idx}"]`) as HTMLElement | null
+    if (!target) return
+    target.classList.add('is-current')
+    const sourceLine = target.closest('.source-line')
+    if (sourceLine) sourceLine.classList.add('is-current-line')
+    target.scrollIntoView({ block: 'center', behavior })
+  })
+}
+
+function stepPreviewMatch(delta: number) {
+  const total = previewMatchCount.value
+  if (total === 0) return
+  currentMatchIdx.value = (currentMatchIdx.value + delta + total) % total
+  focusPreviewHit('smooth')
+}
+
+// ---- 上下分栏拖拽 ----
+
+function startSplitResize(e: PointerEvent) {
+  if (!splitContainerRef.value) return
+  e.preventDefault()
+  isResizingSplit.value = true
+  const container = splitContainerRef.value
+
+  const onMove = (ev: PointerEvent) => {
+    const rect = container.getBoundingClientRect()
+    if (rect.height <= 0) return
+    const ratio = (ev.clientY - rect.top) / rect.height
+    splitRatio.value = Math.min(0.72, Math.max(0.18, ratio))
+  }
+
+  const onUp = () => {
+    isResizingSplit.value = false
+    localStorage.setItem('search.splitRatio', splitRatio.value.toFixed(3))
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+  }
+
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+}
+
+function resetSplitRatio() {
+  splitRatio.value = 0.38
+  localStorage.setItem('search.splitRatio', '0.38')
 }
 
 // ---- 交互 ----
 
 function scrollActiveIntoView() {
   nextTick(() => {
-    const el = listRef.value?.querySelector(`[data-idx="${activeIndex.value}"]`) as HTMLElement | null
+    const host = resultsPaneRef.value ?? listRef.value
+    const el = host?.querySelector(`[data-idx="${activeIndex.value}"]`) as HTMLElement | null
     el?.scrollIntoView({ block: 'nearest' })
   })
+}
+
+function selectResult(index: number) {
+  if (index < 0 || index >= searchResults.value.length) return
+  activeIndex.value = index
 }
 
 function moveActive(delta: number) {
@@ -221,10 +536,6 @@ function openNote(noteId: string) {
   noteStore.setFilterDirectory(note?.directoryId ?? null)
   noteStore.selectNote(noteId)
   emit('close')
-}
-
-function handleSelect(noteId: string) {
-  openNote(noteId)
 }
 
 function abortWebSearch() {
@@ -680,12 +991,26 @@ function handleKeydown(e: KeyboardEvent) {
     moveActive(-1)
     return
   }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
+    if (showSplitResults.value && previewMatchCount.value > 0) {
+      e.preventDefault()
+      stepPreviewMatch(e.shiftKey ? -1 : 1)
+    }
+    return
+  }
+  if (e.key === 'F3') {
+    if (showSplitResults.value && previewMatchCount.value > 0) {
+      e.preventDefault()
+      stepPreviewMatch(e.shiftKey ? -1 : 1)
+    }
+    return
+  }
   if (e.key === 'Enter') {
     if (e.isComposing || e.keyCode === 229) return
-    const target = searchResults.value[activeIndex.value]
+    const target = activeResult.value
     if (target) {
       e.preventDefault()
-      openNote(target.id)
+      openNote(target.note.id)
       return
     }
     if (canAiChat.value) {
@@ -697,7 +1022,18 @@ function handleKeydown(e: KeyboardEvent) {
 
 watch(searchResults, () => {
   activeIndex.value = 0
+  currentMatchIdx.value = 0
 })
+
+watch(
+  [() => activeNote.value?.id, () => activeNote.value?.updatedAt, previewMode, localQuery, matchCase, wholeWord, useRegex],
+  () => {
+    currentMatchIdx.value = 0
+    if (showSplitResults.value) {
+      focusPreviewHit('instant')
+    }
+  }
+)
 
 watch(localQuery, () => {
   if (suppressQueryReset) return
@@ -722,10 +1058,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="search-page" :class="{ 'is-idle': !isActiveLayout }">
+  <div class="search-page" :class="{ 'is-idle': !isActiveLayout, 'is-split-mode': showSplitResults }">
     <div class="search-wrap">
       <!-- 搜索框 -->
-      <div class="search-bar" :class="{ 'is-active': isActiveLayout }">
+      <div class="search-bar" :class="{ 'is-active': isActiveLayout, 'has-error': Boolean(compiledSearch.error) }">
         <i class="i-mdi-magnify search-icon"></i>
         <input
           ref="searchInput"
@@ -734,6 +1070,32 @@ onUnmounted(() => {
           :placeholder="canAiChat ? $t('search.searchAllWithWeb') : $t('search.searchAll')"
           class="search-input"
         />
+        <button v-if="localQuery" type="button" class="clear-btn" :title="$t('search.cancel')" @click="localQuery = ''">
+          <i class="i-mdi-close"></i>
+        </button>
+        <div class="search-options">
+          <button
+            type="button"
+            class="search-opt-btn"
+            :class="{ 'is-active': matchCase }"
+            :title="$t('search.matchCase')"
+            @click="matchCase = !matchCase"
+          >Cc</button>
+          <button
+            type="button"
+            class="search-opt-btn"
+            :class="{ 'is-active': wholeWord }"
+            :title="$t('search.wholeWord')"
+            @click="wholeWord = !wholeWord"
+          >W</button>
+          <button
+            type="button"
+            class="search-opt-btn"
+            :class="{ 'is-active': useRegex, 'is-error': Boolean(compiledSearch.error) }"
+            :title="compiledSearch.error || $t('search.useRegex')"
+            @click="useRegex = !useRegex"
+          >.*</button>
+        </div>
         <button
           v-if="chatHistory.sessions.value.length > 0"
           type="button"
@@ -744,10 +1106,7 @@ onUnmounted(() => {
         >
           <i class="i-mdi-history"></i>
         </button>
-        <button v-if="localQuery" class="clear-btn" :title="$t('search.cancel')" @click="localQuery = ''">
-          <i class="i-mdi-close"></i>
-        </button>
-        <span v-else class="esc-hint">esc</span>
+        <span v-if="!localQuery" class="esc-hint">esc</span>
       </div>
 
       <!-- 空闲态：有历史对话时在搜索框下方展示最近对话快捷入口 -->
@@ -788,8 +1147,150 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 结果列表：有查询、历史面板或对话时出现 -->
-      <div v-if="isActiveLayout" ref="listRef" class="result-list">
+      <!-- PyCharm 风格上下分栏：上为搜索命中的笔记列表，下为实时预览 -->
+      <div
+        v-if="showSplitResults"
+        ref="splitContainerRef"
+        class="search-split-panel"
+        :class="{ 'is-resizing': isResizingSplit }"
+      >
+        <!-- 上半区：紧凑结果列表 -->
+        <div
+          ref="resultsPaneRef"
+          class="split-results"
+          :style="{ flexBasis: `${Math.round(splitRatio * 100)}%` }"
+        >
+          <div
+            v-for="(item, index) in searchResults"
+            :key="item.note.id"
+            :data-idx="index"
+            class="py-result-row"
+            :class="{ 'is-active': index === activeIndex }"
+            @click="selectResult(index)"
+            @dblclick="openNote(item.note.id)"
+          >
+            <div class="py-row-main">
+              <i v-if="item.note.isLocked" class="i-mdi-lock-outline py-row-lock"></i>
+              <span
+                class="py-row-title"
+                v-html="highlightSnippet(item.note.title || $t('search.untitled'))"
+              ></span>
+              <span v-if="item.snippet" class="py-row-sep">—</span>
+              <span
+                v-if="item.snippet"
+                class="py-row-snippet"
+                v-html="highlightSnippet(item.snippet)"
+              ></span>
+            </div>
+            <div class="py-row-right">
+              <span class="py-row-path">{{ dirPathOf(item.note) }}</span>
+              <span v-if="item.firstMatchLine > 0" class="py-row-line">{{ item.firstMatchLine }}</span>
+              <span v-if="item.matchCount > 1" class="py-row-hits">{{ item.matchCount }}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 可拖拽分隔条 -->
+        <div
+          class="split-resizer"
+          @pointerdown="startSplitResize"
+          @dblclick="resetSplitRatio"
+        >
+          <span class="split-resizer-grip"></span>
+        </div>
+
+        <!-- 下半区：选中笔记的实时预览 -->
+        <div v-if="activeNote" class="split-preview">
+          <div class="preview-header">
+            <div class="preview-header-left" @dblclick="openNote(activeNote.id)">
+              <i v-if="activeNote.isLocked" class="i-mdi-lock-outline preview-lock"></i>
+              <span class="preview-note-title">{{ activeNote.title || $t('search.untitled') }}</span>
+              <span class="preview-note-path">{{ dirPathOf(activeNote) }}</span>
+              <span class="preview-note-date">{{ formatDate(activeNote.updatedAt) }}</span>
+            </div>
+
+            <div class="preview-header-actions">
+              <div v-if="previewMatchCount > 0" class="preview-match-nav">
+                <span class="preview-match-counter">{{ currentMatchIdx + 1 }} / {{ previewMatchCount }}</span>
+                <button
+                  type="button"
+                  class="preview-icon-btn"
+                  :title="$t('search.prevMatch')"
+                  @click="stepPreviewMatch(-1)"
+                >
+                  <i class="i-mdi-chevron-up"></i>
+                </button>
+                <button
+                  type="button"
+                  class="preview-icon-btn"
+                  :title="$t('search.nextMatch')"
+                  @click="stepPreviewMatch(1)"
+                >
+                  <i class="i-mdi-chevron-down"></i>
+                </button>
+              </div>
+
+              <div class="preview-mode-switch">
+                <button
+                  type="button"
+                  class="preview-mode-btn"
+                  :class="{ 'is-active': previewMode === 'rendered' }"
+                  @click="previewMode = 'rendered'"
+                >
+                  {{ $t('search.previewRendered') }}
+                </button>
+                <button
+                  type="button"
+                  class="preview-mode-btn"
+                  :class="{ 'is-active': previewMode === 'source' }"
+                  @click="previewMode = 'source'"
+                >
+                  {{ $t('search.previewSource') }}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                class="preview-open-btn"
+                @click="openNote(activeNote.id)"
+              >
+                <i class="i-mdi-open-in-new"></i>
+                <span>{{ $t('search.openNote') }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div ref="previewBodyRef" class="preview-body">
+            <div v-if="!activeNote.content?.trim()" class="preview-empty">
+              {{ $t('search.emptyContent') }}
+            </div>
+
+            <!-- 渲染预览模式 -->
+            <div
+              v-else-if="previewMode === 'rendered'"
+              class="preview-markdown"
+              @click="handleAnswerBodyClick"
+              v-html="renderedPreviewData.html"
+            ></div>
+
+            <!-- 源码行号模式（PyCharm 风格） -->
+            <div v-else class="preview-source">
+              <div
+                v-for="line in sourcePreviewData.lines"
+                :key="line.lineNo"
+                class="source-line"
+                :class="{ 'is-match-line': line.hasMatch }"
+              >
+                <span class="source-gutter">{{ line.lineNo }}</span>
+                <span class="source-code" v-html="line.html"></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 结果列表：历史面板、AI 对话或空结果时出现 -->
+      <div v-else-if="isActiveLayout" ref="listRef" class="result-list">
         <!-- 对话历史面板 -->
         <div v-if="showHistoryPanel" class="history-panel">
           <div class="history-panel-header">
@@ -983,11 +1484,11 @@ onUnmounted(() => {
           </template>
         </div>
 
-        <div v-else-if="searchResults.length === 0" class="empty-state">
+        <div v-else class="empty-state">
           <i class="i-mdi-text-box-search-outline"></i>
           <p>{{ emptyText }}</p>
           <button
-            v-if="canAiChat"
+            v-if="canAiChat && !compiledSearch.error"
             type="button"
             class="web-search-trigger"
             @click="startWebSearch"
@@ -995,33 +1496,6 @@ onUnmounted(() => {
             <i class="i-mdi-robot-outline"></i>
             <span>{{ canWebSearch ? $t('search.webSearchPrompt') : $t('search.agentPromptNoWeb') }}</span>
           </button>
-        </div>
-
-        <div
-          v-for="(note, index) in searchResults"
-          :key="note.id"
-          :data-idx="index"
-          class="result-item"
-          :class="{ 'is-active': index === activeIndex }"
-          @mouseenter="activeIndex = index"
-          @click="handleSelect(note.id)"
-        >
-          <div class="result-title" v-html="highlightKeyword(note.title || $t('search.untitled'), localQuery)"></div>
-          <div
-            v-if="!isSameAsTitle(note)"
-            class="result-preview"
-            v-html="highlightKeyword(getPreview(note.content), localQuery)"
-          ></div>
-
-          <div class="result-meta">
-            <span class="meta-dir">
-              <i class="i-mdi-folder-outline"></i>
-              {{ dirNameOf(note) }}
-            </span>
-            <i v-if="note.isLocked" class="i-mdi-lock-outline meta-lock"></i>
-            <span class="meta-dot">·</span>
-            <span class="meta-date">{{ formatDate(note.updatedAt) }}</span>
-          </div>
         </div>
       </div>
 
@@ -1084,8 +1558,9 @@ onUnmounted(() => {
         </template>
         <template v-else>
           <span v-if="searchResults.length" class="hint"><kbd>↑</kbd><kbd>↓</kbd> {{ $t('search.hintMove') }}</span>
+          <span v-if="searchResults.length && previewMatchCount > 1" class="hint"><kbd>⌘</kbd><kbd>G</kbd> {{ $t('search.hintSwitchMatch') }}</span>
           <span v-if="searchResults.length" class="hint"><kbd>↵</kbd> {{ $t('search.hintOpen') }}</span>
-          <span v-else-if="canAiChat" class="hint"><kbd>↵</kbd> {{ $t('search.hintWebSearch') }}</span>
+          <span v-else-if="canAiChat && !compiledSearch.error" class="hint"><kbd>↵</kbd> {{ $t('search.hintWebSearch') }}</span>
           <span class="hint"><kbd>esc</kbd> {{ $t('search.hintClose') }}</span>
           <span v-if="searchResults.length" class="result-count">{{ $t('search.noteCount', { count: searchResults.length }) }}</span>
         </template>
@@ -1169,12 +1644,16 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 880px;
+  max-width: 960px;
   /* 顶部留出悬浮标题栏（40px + 8px 边距）的位置，避免搜索框被压住 */
-  padding: 50px 18px 10px;
-  transition: padding var(--duration-normal) var(--ease-out);
+  padding: 50px 18px 14px;
+  transition: padding var(--duration-normal) var(--ease-out), max-width var(--duration-normal) var(--ease-out);
   box-sizing: border-box;
   overflow: hidden;
+}
+
+.search-page.is-idle .search-wrap {
+  max-width: 740px;
 }
 
 /* ---- 搜索框（下沉槽位） ---- */
@@ -1182,8 +1661,8 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   align-items: center;
-  height: 46px;
-  padding: 0 14px;
+  height: 44px;
+  padding: 0 12px 0 14px;
   border-radius: 12px;
   border: 1px solid var(--sp-border);
   background: linear-gradient(165deg, var(--sp-panel-strong) 0%, color-mix(in srgb, var(--sp-panel-strong) 78%, transparent) 100%);
@@ -1201,6 +1680,61 @@ onUnmounted(() => {
   border-color: color-mix(in srgb, var(--color-primary) 55%, transparent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 15%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+
+.search-bar.has-error {
+  border-color: rgba(239, 68, 68, 0.6);
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14);
+}
+
+/* PyCharm 风格搜索选项（Cc / W / .*） */
+.search-options {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 6px;
+  padding-left: 8px;
+  border-left: 1px solid var(--sp-line);
+  flex-shrink: 0;
+}
+
+.search-opt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out);
+}
+
+.search-opt-btn:hover {
+  background: var(--sp-row-hover);
+  color: var(--color-text);
+}
+
+.search-opt-btn.is-active {
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+  border-color: color-mix(in srgb, var(--color-primary) 42%, transparent);
+  color: var(--color-primary);
+}
+
+.search-opt-btn.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #ef4444;
 }
 
 .search-icon {
@@ -1626,15 +2160,22 @@ onUnmounted(() => {
 
 /* ---- 底部提示 ---- */
 .search-footer {
+  position: relative;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 14px;
-  padding: 8px 4px 2px;
+  padding: 8px 6px 2px;
   border-top: 1px solid var(--sp-line);
   font-size: 11px;
   color: var(--color-text-secondary);
-  opacity: 0.8;
+  opacity: 0.85;
   flex-shrink: 0;
+}
+
+.search-page.is-split-mode .search-footer {
+  border-top: none;
+  padding-top: 6px;
 }
 
 .hint {
@@ -1654,7 +2195,8 @@ onUnmounted(() => {
 }
 
 .result-count {
-  margin-left: auto;
+  position: absolute;
+  right: 6px;
 }
 
 /* 高亮关键词 */
@@ -2333,5 +2875,642 @@ onUnmounted(() => {
   border: none;
   border-top: 1px solid var(--sp-line);
   margin: 12px 0;
+}
+
+/* ============================================
+   PyCharm 风格上下分栏：上为结果列表卡片，下为实时预览卡片（中间留空分离）
+   ============================================ */
+.search-split-panel {
+  flex: 1;
+  min-height: 0;
+  margin-top: 10px;
+  margin-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+
+.search-split-panel.is-resizing {
+  user-select: none;
+  cursor: row-resize;
+}
+
+/* ---- 上半区：独立圆角玻璃卡片（紧凑结果列表） ---- */
+.split-results {
+  flex: 0 0 38%;
+  min-height: 92px;
+  overflow-y: auto;
+  padding: 5px;
+  scroll-padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--sp-border);
+  background: var(--sp-panel-strong);
+  -webkit-backdrop-filter: var(--sp-blur);
+  backdrop-filter: var(--sp-blur);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+:global([data-theme='dark'] .split-results) {
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.py-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 31px;
+  padding: 0 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.1s var(--ease-out);
+}
+
+.py-result-row:hover {
+  background: var(--sp-row-hover);
+}
+
+.py-result-row.is-active {
+  background: color-mix(in srgb, var(--color-primary) 86%, #1d4ed8);
+  color: #fff;
+}
+
+.py-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.py-row-lock {
+  font-size: 12px;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.py-row-title {
+  flex-shrink: 0;
+  max-width: 42%;
+  font-weight: 600;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.py-row-sep {
+  flex-shrink: 0;
+  opacity: 0.4;
+  font-size: 11px;
+}
+
+.py-row-snippet {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+.py-row-right {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.py-row-path {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.py-row-line {
+  opacity: 0.72;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+}
+
+.py-row-hits {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--sp-sunken);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.py-result-row :deep(mark) {
+  background: var(--sp-mark);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+/* 选中态（PyCharm 标志性高对比蓝条 + 亮黄命中高亮） */
+.py-result-row.is-active .py-row-title,
+.py-result-row.is-active .py-row-snippet,
+.py-result-row.is-active .py-row-right,
+.py-result-row.is-active .py-row-path,
+.py-result-row.is-active .py-row-line {
+  color: #fff;
+}
+
+.py-result-row.is-active .py-row-snippet {
+  opacity: 0.92;
+}
+
+.py-result-row.is-active .py-row-path,
+.py-result-row.is-active .py-row-line {
+  opacity: 0.82;
+}
+
+.py-result-row.is-active .py-row-hits {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
+.py-result-row.is-active :deep(mark) {
+  background: rgba(250, 204, 21, 0.92);
+  color: #1c1917;
+  font-weight: 600;
+}
+
+/* ---- 可拖拽分隔间隙 ---- */
+.split-resizer {
+  position: relative;
+  flex-shrink: 0;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  background: transparent;
+}
+
+.split-resizer-grip {
+  width: 36px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text-secondary) 28%, transparent);
+  transition: background var(--duration-fast) var(--ease-out), width var(--duration-fast) var(--ease-out);
+}
+
+.split-resizer:hover .split-resizer-grip,
+.search-split-panel.is-resizing .split-resizer-grip {
+  width: 52px;
+  background: var(--color-primary);
+}
+
+/* ---- 下半区：独立圆角玻璃卡片（实时笔记预览） ---- */
+.split-preview {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--sp-border);
+  background: var(--sp-panel-strong);
+  -webkit-backdrop-filter: var(--sp-blur);
+  backdrop-filter: var(--sp-blur);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+  overflow: hidden;
+}
+
+:global([data-theme='dark'] .split-preview) {
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.preview-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--sp-line);
+  background: color-mix(in srgb, var(--sp-sunken) 52%, transparent);
+}
+
+.preview-header-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.preview-lock {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  flex-shrink: 0;
+}
+
+.preview-note-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-note-path {
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-note-date {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  opacity: 0.65;
+}
+
+.preview-header-actions {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.preview-match-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 7px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--sp-sunken);
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-match-counter {
+  margin-right: 2px;
+}
+
+.preview-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font-size: 15px;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.preview-icon-btn:hover {
+  background: var(--sp-row-hover);
+  color: var(--color-text);
+}
+
+.preview-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--sp-sunken);
+}
+
+.preview-mode-btn {
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.preview-mode-btn.is-active {
+  background: var(--sp-panel-strong);
+  color: var(--color-text);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.preview-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 42%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-primary) 13%, transparent);
+  color: var(--color-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.preview-open-btn i {
+  font-size: 13px;
+}
+
+.preview-open-btn:hover {
+  background: var(--color-primary);
+  color: #fff;
+}
+
+/* ---- 预览滚动内容区 ---- */
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.preview-empty {
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--color-text-secondary);
+  opacity: 0.7;
+}
+
+/* 渲染 Markdown 预览 */
+.preview-markdown {
+  padding: 16px 20px 28px;
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.preview-markdown :deep(> *:first-child) {
+  margin-top: 0;
+}
+
+.preview-markdown :deep(> *:last-child) {
+  margin-bottom: 0;
+}
+
+.preview-markdown :deep(p) {
+  margin: 0 0 10px;
+}
+
+.preview-markdown :deep(h1),
+.preview-markdown :deep(h2),
+.preview-markdown :deep(h3),
+.preview-markdown :deep(h4) {
+  margin: 16px 0 8px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.preview-markdown :deep(h1) {
+  font-size: 19px;
+}
+
+.preview-markdown :deep(h2) {
+  font-size: 16px;
+}
+
+.preview-markdown :deep(h3) {
+  font-size: 14.5px;
+}
+
+.preview-markdown :deep(ul),
+.preview-markdown :deep(ol) {
+  margin: 6px 0 10px;
+  padding-left: 20px;
+}
+
+.preview-markdown :deep(ul.md-task-list) {
+  list-style: none;
+  padding-left: 2px;
+}
+
+.preview-markdown :deep(.md-task-item) {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.preview-markdown :deep(.md-task-item[data-checked='true']) {
+  opacity: 0.65;
+  text-decoration: line-through;
+}
+
+.preview-markdown :deep(li) {
+  margin: 3px 0;
+}
+
+.preview-markdown :deep(a) {
+  color: var(--color-primary);
+  text-decoration: none;
+}
+
+.preview-markdown :deep(a:hover) {
+  text-decoration: underline;
+}
+
+.preview-markdown :deep(img) {
+  max-width: 100%;
+  border-radius: 8px;
+  margin: 6px 0;
+}
+
+.preview-markdown :deep(blockquote) {
+  margin: 8px 0 10px;
+  padding: 6px 12px;
+  border-left: 3px solid color-mix(in srgb, var(--color-primary) 60%, transparent);
+  background: var(--sp-sunken);
+  border-radius: 0 6px 6px 0;
+  color: var(--color-text-secondary);
+}
+
+.preview-markdown :deep(code) {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sp-sunken);
+}
+
+.preview-markdown :deep(.md-code-block) {
+  position: relative;
+  margin: 8px 0 10px;
+}
+
+.preview-markdown :deep(pre) {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--sp-sunken);
+  overflow-x: auto;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.preview-markdown :deep(pre code) {
+  padding: 0;
+  background: transparent;
+}
+
+.preview-markdown :deep(.md-code-copy) {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--sp-line);
+  border-radius: 6px;
+  background: var(--sp-panel-strong);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.preview-markdown :deep(.md-code-block:hover .md-code-copy),
+.preview-markdown :deep(.md-code-copy.is-copied) {
+  opacity: 1;
+}
+
+.preview-markdown :deep(.md-code-copy-done) {
+  display: none;
+}
+
+.preview-markdown :deep(.md-code-copy.is-copied .md-code-copy-idle) {
+  display: none;
+}
+
+.preview-markdown :deep(.md-code-copy.is-copied .md-code-copy-done) {
+  display: inline-flex;
+  color: #16a34a;
+}
+
+.preview-markdown :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 10px;
+  font-size: 12.5px;
+}
+
+.preview-markdown :deep(th),
+.preview-markdown :deep(td) {
+  padding: 6px 10px;
+  border: 1px solid var(--sp-line);
+  text-align: left;
+}
+
+.preview-markdown :deep(th) {
+  background: var(--sp-sunken);
+  font-weight: 600;
+}
+
+.preview-markdown :deep(hr) {
+  border: none;
+  border-top: 1px solid var(--sp-line);
+  margin: 12px 0;
+}
+
+/* 源码行号模式（PyCharm 编辑器风格） */
+.preview-source {
+  padding: 8px 0 18px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--color-text);
+}
+
+.source-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 14px 0 0;
+  min-height: 21px;
+}
+
+.source-line.is-match-line {
+  background: color-mix(in srgb, var(--sp-mark) 24%, transparent);
+}
+
+.source-line.is-current-line {
+  background: color-mix(in srgb, var(--color-primary) 16%, transparent);
+}
+
+.source-gutter {
+  flex-shrink: 0;
+  width: 44px;
+  padding-right: 12px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  opacity: 0.58;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.source-line.is-current-line .source-gutter {
+  color: var(--color-primary);
+  opacity: 1;
+  font-weight: 600;
+}
+
+.source-code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 预览区命中高亮：普通命中为暖黄，当前焦点命中为高对比高亮 */
+.preview-body :deep(mark.sp-hit) {
+  background: var(--sp-mark);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+.preview-body :deep(mark.sp-hit.is-current) {
+  background: color-mix(in srgb, var(--color-primary) 34%, rgba(168, 85, 247, 0.35));
+  outline: 1.5px solid color-mix(in srgb, var(--color-primary) 72%, transparent);
+  color: var(--color-text);
+  border-radius: 3px;
+}
+
+:global([data-theme='dark'] .preview-body mark.sp-hit.is-current) {
+  background: color-mix(in srgb, var(--color-primary) 52%, rgba(168, 85, 247, 0.45));
+  color: #fff;
 }
 </style>
