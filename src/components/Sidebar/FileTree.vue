@@ -2141,7 +2141,11 @@ onBeforeUnmount(() => {
     inset 0 -1px 0 rgba(0, 0, 0, 0.42);
 }
 
-.file-tree.is-liquid-glass > .tree-head,
+.file-tree.is-liquid-glass > .tree-head {
+  position: relative;
+  z-index: 2;
+}
+
 .file-tree.is-liquid-glass > .tree-body,
 .file-tree.is-liquid-glass > :deep(.contribution-graph),
 .file-tree.is-liquid-glass > .tree-foot {

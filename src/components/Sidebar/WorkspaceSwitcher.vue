@@ -17,7 +17,23 @@ function isSynced(workspaceId: string): boolean {
 }
 
 const rootEl = ref<HTMLElement | null>(null)
+const cardEl = ref<HTMLElement | null>(null)
 const open = ref(false)
+/** Teleport 到 body 后的固定坐标：脱离侧栏/液体玻璃的 stacking context，不被文件树或编辑器遮挡/裁切 */
+const cardPos = ref({ top: 0, left: 0 })
+const CARD_WIDTH = 220
+const VIEWPORT_MARGIN = 8
+
+function updateCardPos() {
+  const el = rootEl.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - CARD_WIDTH - VIEWPORT_MARGIN)
+  cardPos.value = {
+    top: Math.round(rect.bottom + 6),
+    left: Math.round(Math.min(Math.max(VIEWPORT_MARGIN, rect.left), maxLeft)),
+  }
+}
 /** 新增流程里系统文件夹选择器还开着的时候也算忙，避免重复点 */
 const adding = ref(false)
 
@@ -32,7 +48,7 @@ function setRenameInput(el: unknown) {
 /** 点卡片外侧：mousedown 阶段就关，免得先触发输入框 blur 再提交改名 */
 function onOutsidePointer(event: MouseEvent) {
   const target = event.target as Node | null
-  if (rootEl.value && target && rootEl.value.contains(target)) return
+  if (target && (rootEl.value?.contains(target) || cardEl.value?.contains(target))) return
   close()
 }
 
@@ -44,8 +60,10 @@ function onWindowKeydown(event: KeyboardEvent) {
 
 function openCard() {
   if (open.value) return
+  updateCardPos()
   open.value = true
   window.addEventListener('keydown', onWindowKeydown)
+  window.addEventListener('resize', updateCardPos)
   document.addEventListener('mousedown', onOutsidePointer, true)
 }
 
@@ -55,6 +73,7 @@ function close() {
   renamingId.value = null
   renameValue.value = ''
   window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('resize', updateCardPos)
   document.removeEventListener('mousedown', onOutsidePointer, true)
 }
 
@@ -71,6 +90,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('resize', updateCardPos)
   document.removeEventListener('mousedown', onOutsidePointer, true)
 })
 
@@ -160,61 +180,68 @@ async function addSpace() {
       <i class="i-mdi-chevron-down ws-trigger-arrow"></i>
     </button>
 
-    <div v-if="open" class="ws-card">
-      <div class="ws-head">{{ t('workspace.label') }}</div>
+    <Teleport to="body">
+      <div
+        v-if="open"
+        ref="cardEl"
+        class="ws-card"
+        :style="{ top: `${cardPos.top}px`, left: `${cardPos.left}px` }"
+      >
+        <div class="ws-head">{{ t('workspace.label') }}</div>
 
-      <div class="ws-list">
-        <div v-for="item in ws.workspaces" :key="item.id" class="ws-item">
-          <input
-            v-if="renamingId === item.id"
-            :ref="setRenameInput"
-            v-model="renameValue"
-            class="ws-rename"
-            type="text"
-            :placeholder="t('workspace.renamePlaceholder')"
-            @click.stop
-            @keydown.enter.stop="commitRename"
-            @keydown.esc.stop="cancelRename"
-            @blur="commitRename"
-          />
-          <div
-            v-else
-            class="ws-row"
-            :class="{ 'is-current': item.id === ws.currentId }"
-            role="button"
-            tabindex="0"
-            @click="selectWorkspace(item.id)"
-            @keydown.enter="selectWorkspace(item.id)"
-          >
-            <i class="ws-check" :class="item.id === ws.currentId ? 'i-mdi-check' : ''"></i>
-            <i
-              v-if="isSynced(item.id)"
-              class="i-mdi-cloud-outline ws-cloud"
-              :title="t('workspace.cloudSyncOn')"
-            ></i>
-            <span class="ws-name" :title="displayNameOf(item)">{{ displayNameOf(item) }}</span>
-            <span v-if="item.kind === 'custom'" class="ws-actions" @click.stop>
-              <button class="ws-action" type="button" :title="t('workspace.rename')" @click.stop="startRename(item)">
-                <i class="i-mdi-pencil-outline"></i>
-              </button>
-              <button
-                class="ws-action danger"
-                type="button"
-                :title="t('workspace.remove')"
-                @click.stop="removeSpace(item)"
-              >
-                <i class="i-mdi-trash-can-outline"></i>
-              </button>
-            </span>
+        <div class="ws-list">
+          <div v-for="item in ws.workspaces" :key="item.id" class="ws-item">
+            <input
+              v-if="renamingId === item.id"
+              :ref="setRenameInput"
+              v-model="renameValue"
+              class="ws-rename"
+              type="text"
+              :placeholder="t('workspace.renamePlaceholder')"
+              @click.stop
+              @keydown.enter.stop="commitRename"
+              @keydown.esc.stop="cancelRename"
+              @blur="commitRename"
+            />
+            <div
+              v-else
+              class="ws-row"
+              :class="{ 'is-current': item.id === ws.currentId }"
+              role="button"
+              tabindex="0"
+              @click="selectWorkspace(item.id)"
+              @keydown.enter="selectWorkspace(item.id)"
+            >
+              <i class="ws-check" :class="item.id === ws.currentId ? 'i-mdi-check' : ''"></i>
+              <i
+                v-if="isSynced(item.id)"
+                class="i-mdi-cloud-outline ws-cloud"
+                :title="t('workspace.cloudSyncOn')"
+              ></i>
+              <span class="ws-name" :title="displayNameOf(item)">{{ displayNameOf(item) }}</span>
+              <span v-if="item.kind === 'custom'" class="ws-actions" @click.stop>
+                <button class="ws-action" type="button" :title="t('workspace.rename')" @click.stop="startRename(item)">
+                  <i class="i-mdi-pencil-outline"></i>
+                </button>
+                <button
+                  class="ws-action danger"
+                  type="button"
+                  :title="t('workspace.remove')"
+                  @click.stop="removeSpace(item)"
+                >
+                  <i class="i-mdi-trash-can-outline"></i>
+                </button>
+              </span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <button class="ws-add" type="button" :disabled="adding || ws.switching" @click="addSpace">
-        <i class="i-mdi-plus"></i>
-        <span class="ws-add-text">{{ t('workspace.add') }}</span>
-      </button>
-    </div>
+        <button class="ws-add" type="button" :disabled="adding || ws.switching" @click="addSpace">
+          <i class="i-mdi-plus"></i>
+          <span class="ws-add-text">{{ t('workspace.add') }}</span>
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -281,15 +308,13 @@ async function addSpace() {
   color: var(--color-text-secondary);
 }
 
-/* 下拉卡片 */
+/* 下拉卡片（Teleport 到 body，fixed 定位） */
 .ws-card {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 300;
+  position: fixed;
+  z-index: 360;
   width: 220px;
   padding: var(--space-1);
-  background: var(--color-surface);
+  background: var(--color-popup-bg, var(--color-surface));
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
