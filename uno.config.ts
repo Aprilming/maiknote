@@ -1,6 +1,5 @@
 import {
   defineConfig,
-  presetAttributify,
   presetIcons,
   presetUno,
   transformerDirectives,
@@ -12,7 +11,6 @@ export default defineConfig({
   safelist: ['i-mdi-content-copy', 'i-mdi-check'],
   presets: [
     presetUno(),
-    presetAttributify(),
     presetIcons({
       scale: 1.2,
       warn: true,

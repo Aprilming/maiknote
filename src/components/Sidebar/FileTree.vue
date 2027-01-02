@@ -977,11 +977,17 @@ function resetDrag() {
   dragGhost.value = null
 }
 
+function onDragSelectStart(e: Event) {
+  e.preventDefault()
+}
+
 function detachDragListeners() {
   window.removeEventListener('pointermove', onDragMove)
   window.removeEventListener('pointerup', onDragEnd)
   window.removeEventListener('pointercancel', onDragEnd)
-  document.body.style.userSelect = ''
+  window.removeEventListener('blur', onDragEnd)
+  document.removeEventListener('selectstart', onDragSelectStart, true)
+  document.body.classList.remove('file-tree-dragging')
 }
 
 function beginDrag(e: PointerEvent, mode: 'note' | 'dir', id: string, label: string) {
@@ -990,11 +996,19 @@ function beginDrag(e: PointerEvent, mode: 'note' | 'dir', id: string, label: str
   const target = e.target as HTMLElement | null
   // 行内按钮/输入框上按下时不算拖拽
   if (target && target.closest('input, .row-actions, .orphan-action, .note-pin, .note-desktop-icon')) return
+  // 若侧栏内有正在编辑的输入框，先失焦提交，再阻止 pointerdown 默认行为避免 WKWebView 启动文字选区
+  const active = document.activeElement as HTMLElement | null
+  if (active && active.closest('.file-tree input')) {
+    active.blur()
+  }
+  e.preventDefault()
   dragOrigin = { mode, id, label, x: e.clientX, y: e.clientY }
   dragging = false
   window.addEventListener('pointermove', onDragMove)
   window.addEventListener('pointerup', onDragEnd)
   window.addEventListener('pointercancel', onDragEnd)
+  window.addEventListener('blur', onDragEnd)
+  document.addEventListener('selectstart', onDragSelectStart, true)
 }
 
 function onDragMove(e: PointerEvent) {
@@ -1003,13 +1017,15 @@ function onDragMove(e: PointerEvent) {
   if (!dragging && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) < 4) return
   if (!dragging) {
     dragging = true
-    document.body.style.userSelect = 'none'
+    document.body.classList.add('file-tree-dragging')
+    window.getSelection()?.removeAllRanges()
     if (origin.mode === 'note') {
       dragNoteId.value = origin.id
     } else {
       dragDirId.value = origin.id
     }
   }
+  e.preventDefault()
   dragGhost.value = { x: e.clientX, y: e.clientY, label: origin.label, isDir: origin.mode === 'dir' }
 
   // 用坐标反查指针下面的行
@@ -1352,6 +1368,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  dragOrigin = null
+  dragging = false
+  detachDragListeners()
+  resetDrag()
   stopResize()
   cancelHoverTimers()
   if (sidebarCascadeTimer !== null) {
@@ -3910,5 +3930,14 @@ onBeforeUnmount(() => {
   .foot-icon-btn:active {
     transform: none !important;
   }
+}
+</style>
+
+<style>
+/* 目录/笔记拖拽期间全局禁止选中文字（WKWebView 下需带 -webkit- 前缀并覆盖编辑器等后代元素） */
+body.file-tree-dragging,
+body.file-tree-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 </style>

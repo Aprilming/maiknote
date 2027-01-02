@@ -761,7 +761,12 @@ async function pasteClipboard() {
   try {
     const text = await readText()
     if (text) {
-      ed.chain().focus().insertContent(text).run()
+      if (ed.state.selection.$from.parent.type.spec.code) {
+        ed.view.dispatch(ed.state.tr.insertText(text.replace(/\r\n?/g, '\n')).scrollIntoView())
+        ed.view.focus()
+      } else {
+        ed.chain().focus().insertContent(text).run()
+      }
     }
   } catch (err) {
     console.error('粘贴失败:', err)
@@ -3098,6 +3103,18 @@ const editor = useEditor({
           reader.readAsDataURL(file)
           return true
         }
+      }
+
+      // 代码块内一律按纯文本原样粘贴，不做 Markdown 链接 / URL 富文本转换
+      // （否则 insertContent 会把 <br>/<a> 或多行空行拆成段落并顶出代码块）
+      if (view.state.selection.$from.parent.type.spec.code) {
+        const text = clipboardData.getData('text/plain')
+        if (text) {
+          event.preventDefault()
+          view.dispatch(view.state.tr.insertText(text.replace(/\r\n?/g, '\n')).scrollIntoView())
+          return true
+        }
+        return false
       }
 
       // 非图片内容，尝试处理 Markdown 链接语法
