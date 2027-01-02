@@ -108,6 +108,14 @@ function normalizeUpdateCheckFrequency(value: unknown): UpdateCheckFrequency {
   return 'daily'
 }
 
+/** 更新方式：direct=直连 GitHub / 91kfc=加速域名 github.91kfc.vip / gh-proxy=加速域名 gh-proxy.com */
+export type UpdateSource = 'direct' | '91kfc' | 'gh-proxy'
+
+function normalizeUpdateSource(value: unknown): UpdateSource {
+  if (value === 'direct' || value === '91kfc' || value === 'gh-proxy') return value
+  return 'direct'
+}
+
 
 /** 兼容老版本 localStorage：曾经是 boolean（浮在最上层），也可能是缺失/脏值 */
 function normalizeDesktopNoteLevel(parsed: Partial<AppSettings> & { desktopNoteOnTop?: unknown }): DesktopNoteLevel {
@@ -223,6 +231,7 @@ export interface AppSettings {
   autoSaveInterval: number // milliseconds
   autoDeleteDays: number // 0 = disabled
   updateCheckFrequency: UpdateCheckFrequency // 自动检查更新频率：1天 / 7天 / 永不（手动）
+  updateSource: UpdateSource // 更新方式：直连 / 91kfc 加速 / gh-proxy 加速
   shortcuts: ShortcutSettings
   pinShortcutScope: ShortcutScope // 置顶快捷键作用范围
   pinOffBehavior: PinOffBehavior // 取消置顶时：依旧显示页面 / 隐藏页面
@@ -295,6 +304,7 @@ export const useSettingStore = defineStore('setting', () => {
     autoSaveInterval: 500,
     autoDeleteDays: 0,
     updateCheckFrequency: 'daily',
+    updateSource: 'direct',
     codeTheme: 'tokyo-night-dark',
     editorStylePreset: 'default',
     customEditorStyle: {
@@ -359,6 +369,7 @@ export const useSettingStore = defineStore('setting', () => {
       : key === 'appLiquidGlass' ? Boolean(value)
       : key === 'appLiquidGlassIntensity' ? clampLiquidGlassIntensity(value)
       : key === 'updateCheckFrequency' ? normalizeUpdateCheckFrequency(value)
+      : key === 'updateSource' ? normalizeUpdateSource(value)
       : key === 'ipApiUrl' ? String(value ?? '').trim()
       : key === 'noteLogoStyle' ? normalizeNoteLogoStyle(value)
       : key === 'noteLogoVariant' ? normalizeNoteLogoVariant(settings.value.noteLogoStyle, value)
@@ -423,6 +434,7 @@ export const useSettingStore = defineStore('setting', () => {
             parsed.appLiquidGlassIntensity ?? settings.value.appLiquidGlassIntensity,
           ),
           updateCheckFrequency: normalizeUpdateCheckFrequency(parsed.updateCheckFrequency ?? settings.value.updateCheckFrequency),
+          updateSource: normalizeUpdateSource(parsed.updateSource ?? settings.value.updateSource),
           noteLogoStyle: normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
           noteLogoVariant: normalizeNoteLogoVariant(
             normalizeNoteLogoStyle(parsed.noteLogoStyle ?? settings.value.noteLogoStyle),
@@ -545,6 +557,7 @@ export const useSettingStore = defineStore('setting', () => {
       autoSaveInterval: 500,
       autoDeleteDays: 0,
       updateCheckFrequency: 'daily',
+      updateSource: 'direct',
       codeTheme: 'tokyo-night-dark',
       editorStylePreset: 'default',
       customEditorStyle: {

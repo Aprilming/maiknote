@@ -64,9 +64,46 @@ mod apple {
         }
     }
 
-    /// 检测是否由 launchd 启动（SMAppService 方式）
-    pub fn is_launched_by_launchd() -> bool {
-        unsafe { libc::getppid() == 1 }
+    /// 检测本次启动是否由 macOS 登录项触发（SMAppService / 系统设置 → 登录项）。
+    ///
+    /// 注意：**绝对不能**用 `getppid() == 1` 判断——macOS 上从 Finder / 应用程序 / Spotlight /
+    /// 启动台手动打开的所有 `.app` 父进程都是 `launchd`（PID 1），那样会把每一次正常打开都
+    /// 误判成开机自启。
+    ///
+    /// 正确方式是在 `applicationDidFinishLaunching:`（即 Tauri 的 `RunEvent::Ready`）里检查
+    /// 当前 AppleEvent：`kAEOpenApplication ('oapp')` 的 `keyAEPropData ('prdt')` 参数是否为
+    /// `keyAELaunchedAsLogInItem ('lgit')`。
+    pub fn is_launched_as_login_item() -> bool {
+        const K_AE_OPEN_APPLICATION: u32 = u32::from_be_bytes(*b"oapp");
+        const KEY_AE_PROP_DATA: u32 = u32::from_be_bytes(*b"prdt");
+        const KEY_AE_LAUNCHED_AS_LOGIN_ITEM: u32 = u32::from_be_bytes(*b"lgit");
+
+        unsafe {
+            let Ok(cls_name) = CStr::from_bytes_with_nul(b"NSAppleEventManager\0") else {
+                return false;
+            };
+            let Some(cls) = AnyClass::get(cls_name) else {
+                return false;
+            };
+            let manager: *mut AnyObject = msg_send![cls, sharedAppleEventManager];
+            if manager.is_null() {
+                return false;
+            }
+            let event: *mut AnyObject = msg_send![manager, currentAppleEvent];
+            if event.is_null() {
+                return false;
+            }
+            let event_id: u32 = msg_send![event, eventID];
+            if event_id != K_AE_OPEN_APPLICATION {
+                return false;
+            }
+            let prop: *mut AnyObject = msg_send![event, paramDescriptorForKeyword: KEY_AE_PROP_DATA];
+            if prop.is_null() {
+                return false;
+            }
+            let code: u32 = msg_send![prop, enumCodeValue];
+            code == KEY_AE_LAUNCHED_AS_LOGIN_ITEM
+        }
     }
 }
 
@@ -76,7 +113,7 @@ mod apple {
     pub fn enable() -> Result<(), String> { Err("不支持".to_string()) }
     pub fn disable() -> Result<(), String> { Err("不支持".to_string()) }
     pub fn is_enrolled() -> Result<bool, String> { Ok(false) }
-    pub fn is_launched_by_launchd() -> bool { false }
+    pub fn is_launched_as_login_item() -> bool { false }
 }
 
 // ====== 回退方案: LaunchAgent plist ======
@@ -210,14 +247,19 @@ pub fn is_enabled() -> bool {
     is_plist_enabled()
 }
 
-/// 检测当前进程是否由开机自启启动
+/// 检测是否带了旧版 LaunchAgent plist 的开机自启参数 `--flag1`（可在 `setup` 早期调用）
+pub fn is_autolaunch_arg() -> bool {
+    std::env::args().any(|a| a == LAUNCH_ARG)
+}
+
+/// 检测当前进程是否由开机自启启动（需在 `RunEvent::Ready` / `applicationDidFinishLaunching` 内调用）
 pub fn is_autolaunch() -> bool {
-    // 方式 1: 命令行参数 --flag1（plist 方式）
-    if std::env::args().any(|a| a == LAUNCH_ARG) {
+    // 方式 1: 命令行参数 --flag1（LaunchAgent plist 方式）
+    if is_autolaunch_arg() {
         return true;
     }
-    // 方式 2: 父进程为 launchd（SMAppService 方式）
-    if apple::is_available() && apple::is_launched_by_launchd() {
+    // 方式 2: macOS 登录项 AppleEvent 标记（SMAppService / 系统设置 → 登录项）
+    if apple::is_launched_as_login_item() {
         return true;
     }
     false

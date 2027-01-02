@@ -3,7 +3,7 @@ import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { PhysicalPosition } from '@tauri-apps/api/dpi'
-import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel, type UpdateCheckFrequency } from '@/stores/settingStore'
+import { useSettingStore, DEFAULT_IP_API_URL, normalizeIpApiUrl, DEFAULT_SHORTCUTS, type ShortcutSettings, type ShortcutScope, type PinOffBehavior, type CodeTheme, type EditorStylePreset, type DesktopNoteLevel, type UpdateCheckFrequency, type UpdateSource } from '@/stores/settingStore'
 import { useNoteStore } from '@/stores/noteStore'
 import { useWebdavStore } from '@/stores/webdavStore'
 import { editorStylePresets } from '@/composables/editorStylePresets'
@@ -106,6 +106,12 @@ const checkLoading = computed(() => downloadState.value === 'checking')
 const tagsUrl = 'https://github.com/Aprilming/maiknote/tags'
 // IP 助手：查询地址在通用设置里可改（空值/非法值回落到 DEFAULT_IP_API_URL），项目地址是自建部署镜像
 const ipProjectUrl = 'https://hub.docker.com/r/aprilming/ipip'
+
+function openExternalUrl(url: string) {
+  void openUrl(url).catch((err) => {
+    console.error('Failed to open external URL:', url, err)
+  })
+}
 
 // ---- 关于页：隐私承诺（内容组件化，欢迎页 / 弹窗共用同一份文案） ----
 const privacyDialogVisible = ref(false)
@@ -273,6 +279,13 @@ const updateCheckFrequencyOptions = computed((): Array<{ value: UpdateCheckFrequ
   { value: 'daily', label: t('settings.updateFreqDaily') },
   { value: 'weekly', label: t('settings.updateFreqWeekly') },
   { value: 'never', label: t('settings.updateFreqNever') },
+])
+
+/** 更新方式选项（直连 / 原本加速域名 github.91kfc.vip / 新增加速域名 gh-proxy.com） */
+const updateSourceOptions = computed((): Array<{ value: UpdateSource; label: string; title: string }> => [
+  { value: 'direct', label: t('settings.updateSourceDirect'), title: 'https://github.com' },
+  { value: '91kfc', label: t('settings.updateSource91kfc'), title: 'https://github.91kfc.vip/' },
+  { value: 'gh-proxy', label: t('settings.updateSourceGhProxy'), title: 'https://gh-proxy.com/' },
 ])
 
 // ---------------- 钉在桌面的笔记卡片 ----------------
@@ -596,7 +609,9 @@ const searchItems = computed(() => {
 
     { id: 'checkUpdate', category: 'about', labelKey: 'settings.checkUpdate' },
     { id: 'updateCheckFrequency', category: 'about', labelKey: 'settings.updateCheckFrequency', descKey: 'settings.updateCheckFrequencyDesc' },
+    { id: 'updateSource', category: 'about', labelKey: 'settings.updateSource', descKey: 'settings.updateSourceDesc' },
     { id: 'userGuide', category: 'about', labelKey: 'settings.userGuide' },
+    { id: 'resetOnboarding', category: 'about', labelKey: 'settings.resetOnboarding', descKey: 'settings.resetOnboardingDesc' },
     { id: 'versionTags', category: 'about', labelKey: 'settings.versionTags' },
     { id: 'privacyTitle', category: 'about', labelKey: 'settings.privacyTitle' },
   ]
@@ -1033,6 +1048,11 @@ watch(
 /** 打开内置使用教程：面板挂在 App.vue 上，这里只派发事件 */
 function openUserGuide() {
   window.dispatchEvent(new Event('marknote:open-guide'))
+}
+
+/** 重置首次引导状态（隐私承诺 → 使用教程 → 快捷键练习），并回到主页面立即开始 */
+function resetOnboarding() {
+  window.dispatchEvent(new Event('marknote:reset-onboarding'))
 }
 
 function getPromptPreview(prompt: string): string {
@@ -3037,6 +3057,28 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     </div>
                   </div>
 
+                  <div class="row" data-setting-id="updateSource">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.updateSource') }}</span>
+                      <span
+                        class="tip"
+                        @mouseenter="showTip($event, $t('settings.updateSourceDesc'))"
+                        @mouseleave="hideTip"
+                      >?</span>
+                    </div>
+                    <div class="seg" role="radiogroup" :aria-label="$t('settings.updateSource')">
+                      <button
+                        v-for="opt in updateSourceOptions"
+                        :key="opt.value"
+                        class="seg-btn"
+                        :class="{ active: settingStore.settings.updateSource === opt.value }"
+                        :title="opt.title"
+                        type="button"
+                        @click="settingStore.updateSettings('updateSource', opt.value)"
+                      >{{ opt.label }}</button>
+                    </div>
+                  </div>
+
                   <div class="row" data-setting-id="userGuide">
                     <div class="row-left">
                       <span class="row-title">{{ $t('settings.userGuide') }}</span>
@@ -3048,11 +3090,28 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                     </button>
                   </div>
 
+                  <div class="row" data-setting-id="resetOnboarding">
+                    <div class="row-left">
+                      <span class="row-title">{{ $t('settings.resetOnboarding') }}</span>
+                      <span class="row-desc">{{ $t('settings.resetOnboardingDesc') }}</span>
+                    </div>
+                    <button class="btn" type="button" @click="resetOnboarding">
+                      <i class="i-mdi-restart"></i>
+                      <span>{{ $t('settings.resetOnboardingBtn') }}</span>
+                    </button>
+                  </div>
+
                   <div class="row" data-setting-id="versionTags">
                     <div class="row-left">
                       <span class="row-title">{{ $t('settings.versionTags') }}</span>
                     </div>
-                    <a :href="tagsUrl" target="_blank" rel="noreferrer" class="btn link-btn-filled">
+                    <a
+                      :href="tagsUrl"
+                      target="_blank"
+                      rel="noreferrer"
+                      class="btn link-btn-filled"
+                      @click.prevent="openExternalUrl(tagsUrl)"
+                    >
                       <i class="i-mdi-tag-outline"></i>
                       <span>{{ $t('settings.versionTags') }}</span>
                       <i class="i-mdi-open-in-new"></i>
@@ -3066,13 +3125,25 @@ async function handleSkillUnlink(target: SkillTargetInfo) {
                 <div class="card ip-card">
                   <p class="ip-card-desc">{{ $t('settings.ipAssistantDesc') }}</p>
                   <div class="ip-card-links">
-                    <a class="ip-card-link" :href="ipApiUrlEffective" target="_blank" rel="noreferrer">
+                    <a
+                      class="ip-card-link"
+                      :href="ipApiUrlEffective"
+                      target="_blank"
+                      rel="noreferrer"
+                      @click.prevent="openExternalUrl(ipApiUrlEffective)"
+                    >
                       <i class="i-mdi-link-variant"></i>
                       <span class="ip-card-label">{{ $t('settings.ipAssistantApi') }}</span>
                       <code class="ip-card-url">{{ ipApiUrlEffective }}</code>
                       <i class="i-mdi-open-in-new ip-card-open"></i>
                     </a>
-                    <a class="ip-card-link" :href="ipProjectUrl" target="_blank" rel="noreferrer">
+                    <a
+                      class="ip-card-link"
+                      :href="ipProjectUrl"
+                      target="_blank"
+                      rel="noreferrer"
+                      @click.prevent="openExternalUrl(ipProjectUrl)"
+                    >
                       <i class="i-mdi-docker"></i>
                       <span class="ip-card-label">{{ $t('settings.ipAssistantProject') }}</span>
                       <code class="ip-card-url">{{ ipProjectUrl }}</code>

@@ -112,19 +112,31 @@ function closeGuide() {
   }
 }
 
-/** 快捷键练习：start=等用户收窗口，hidden=已收起，等用户按回来 */
+/** 快捷键练习状态：start=等用户收窗口，hidden=已收起，done=已完成一次完整唤出/收起 */
 const showShortcutCoach = ref(false)
-const coachPhase = ref<'start' | 'hidden'>('start')
+const coachPhase = ref<'start' | 'hidden' | 'done'>('start')
 
 function finishShortcutCoach() {
   if (!showShortcutCoach.value) return
   showShortcutCoach.value = false
   coachPhase.value = 'start'
+  currentView.value = 'editor'
   settingStore.updateSettings('shortcutTutorialSeen', true)
 }
 
 function openGuide() {
   showGuide.value = true
+}
+
+/** 重置首次启动引导（隐私欢迎页 → 使用教程 → 快捷键练习），回到主页面立即重新走一遍 */
+function resetOnboarding() {
+  showGuide.value = false
+  showShortcutCoach.value = false
+  coachPhase.value = 'start'
+  settingStore.updateSettings('guideSeen', false)
+  settingStore.updateSettings('shortcutTutorialSeen', false)
+  settingStore.updateSettings('privacyAcknowledged', false)
+  currentView.value = 'editor'
 }
 
 // 隐私承诺先看完，再看教程，两个弹层不叠在一起
@@ -162,6 +174,7 @@ let unlistenMainToggle: UnlistenFn | null = null
 onMounted(async () => {
   window.addEventListener('marknote:toggle-sidebar', handleToggleSidebarEvent)
   window.addEventListener('marknote:open-guide', openGuide)
+  window.addEventListener('marknote:reset-onboarding', resetOnboarding)
   try {
     unlistenTrayGuide = await listen('marknote:open-guide', () => openGuide())
     // ⌥⌘A 由后端全局快捷键处理，这里靠它回报的状态推进练习进度
@@ -178,9 +191,9 @@ onMounted(async () => {
     unlistenMainToggle = await listen<boolean>('marknote:main-toggled', ({ payload }) => {
       if (!showShortcutCoach.value) return
       if (!payload) {
-        coachPhase.value = 'hidden'
+        if (coachPhase.value === 'start') coachPhase.value = 'hidden'
       } else if (coachPhase.value === 'hidden') {
-        finishShortcutCoach()
+        coachPhase.value = 'done'
       }
     })
   } catch {
@@ -190,6 +203,7 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('marknote:toggle-sidebar', handleToggleSidebarEvent)
   window.removeEventListener('marknote:open-guide', openGuide)
+  window.removeEventListener('marknote:reset-onboarding', resetOnboarding)
   unlistenTrayGuide?.()
   unlistenTrayGuide = null
   unlistenMainToggle?.()
@@ -348,14 +362,14 @@ async function ensureWindowVisible() {
   }
 }
 onMounted(async () => {
+  // 先同步加载本地设置，避免已确认隐私的用户在等待 IPC 时闪烁引导页
+  settingStore.loadSettings()
+
   // 获取 Tauri 窗口实例
   const appWindow = getCurrentWindow()
 
   // 冷启动时强制居中（需尽早执行，避免等待 iCloud 加载等耗时操作）
   await appWindow.center()
-
-  // Load settings
-  settingStore.loadSettings()
 
   // 启动时把 macOS 应用图标同步成设置里选中的 Logo（后台进行，不阻塞界面）
   void syncAppIcon(settingStore.settings.noteLogoVariant)
@@ -411,8 +425,8 @@ onMounted(async () => {
     if (focused) {
       // 窗口获得焦点时检查是否在可见显示器内
       ensureWindowVisible()
-      // 按回快捷键把窗口叫回来了 -> 练习完成
-      if (showShortcutCoach.value && coachPhase.value === 'hidden') finishShortcutCoach()
+      // 按回快捷键把窗口叫回来了 -> 标记第一步快捷键练习完成（不直接关闭整个多步引导）
+      if (showShortcutCoach.value && coachPhase.value === 'hidden') coachPhase.value = 'done'
       // 长期常驻不退出时，窗口回到前台顺带按频率检查是否到期
       if (isAppReady.value) {
         void checkForUpdatesIfDue(settingStore.settings.updateCheckFrequency)
@@ -534,10 +548,16 @@ onUnmounted(() => {
     <!-- 内置使用教程：第一次启动自动弹一次，关掉后不再自动出现 -->
     <GuidePanel v-if="showGuide" :first-run="isFirstRun" @close="closeGuide" />
 
-    <!-- 首次引导的最后一环：亲手按一次 ⌥⌘A -->
+    <!-- 首次启动交互式多步引导（居中卡片，涵盖唤出快捷键、目录栏、搜索页、背景配色、液体玻璃等） -->
     <ShortcutCoach
       v-if="showShortcutCoach && !showGuide"
       :phase="coachPhase"
+      :sidebar-visible="sidebarVisible"
+      :is-search-open="currentView === 'search'"
+      :theme="currentTheme"
+      @toggle-sidebar="toggleSidebar"
+      @toggle-search="currentView === 'search' ? closeSearchPage() : openSearchPage()"
+      @ensure-editor="currentView = 'editor'"
       @skip="finishShortcutCoach"
     />
 

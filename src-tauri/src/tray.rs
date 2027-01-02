@@ -158,24 +158,42 @@ pub fn reveal_on_launch(app: &AppHandle) {
     let _ = window.show();
     let _ = window.set_focus();
     #[cfg(target_os = "macos")]
-    raise_native(&window);
+    {
+        raise_native(&window);
+        // Accessory 应用冷启动时，Finder / Spotlight 动画偶发在首帧后把焦点抢走，
+        // 150ms 后再补一次激活与置前（仅在窗口仍可见时，避免打断用户主动收起）。
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let inner = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(w) = inner.get_webview_window("main") {
+                    if w.is_visible().unwrap_or(false) {
+                        raise_native(&w);
+                    }
+                }
+            });
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn raise_native(window: &tauri::WebviewWindow) {
     use cocoa::appkit::NSApp;
-    use cocoa::base::id;
+    use cocoa::base::{id, nil};
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
 
     unsafe {
-        // Accessory 应用没有 Dock 图标，普通 show() 不会自己浮上来，
-        // orderFrontRegardless 才不管当前激活的是谁。
-        if let Ok(ns_window) = window.ns_window() {
-            let ptr = ns_window as id as *mut AnyObject;
-            let _: () = msg_send![ptr, orderFrontRegardless];
-        }
+        // Accessory 应用没有 Dock 图标，先激活应用再 makeKeyAndOrderFront + orderFrontRegardless，
+        // 才能不管当前激活的是谁都稳稳浮到最前面并拿到键盘焦点。
         let ns_app = NSApp() as id as *mut AnyObject;
         let _: () = msg_send![ns_app, activateIgnoringOtherApps: true];
+        if let Ok(ns_window) = window.ns_window() {
+            let ptr = ns_window as id as *mut AnyObject;
+            let nil_ptr = nil as *mut AnyObject;
+            let _: () = msg_send![ptr, makeKeyAndOrderFront: nil_ptr];
+            let _: () = msg_send![ptr, orderFrontRegardless];
+        }
     }
 }

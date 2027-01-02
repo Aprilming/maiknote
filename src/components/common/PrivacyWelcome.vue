@@ -62,7 +62,7 @@ function onKeydown(e: KeyboardEvent) {
 .welcome-mask {
   position: fixed;
   inset: 0;
-  z-index: 640;
+  z-index: 20030;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -80,7 +80,7 @@ function onKeydown(e: KeyboardEvent) {
   max-height: 86vh;
   padding: 20px 22px 16px;
   border-radius: 16px;
-  background: var(--color-popup-bg, var(--color-surface));
+  background: var(--color-background);
   border: 1px solid var(--color-border);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.3);
   overflow: hidden;

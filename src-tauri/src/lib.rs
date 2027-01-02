@@ -2680,8 +2680,8 @@ fn read_clipboard(app: AppHandle) -> Result<String, String> {
 }
 
 pub fn run() {
-    // 检测是否是开机自启启动
-    let is_autolaunch = autostart::is_autolaunch();
+    // 旧版 LaunchAgent plist 方式可在早期凭参数立即隐藏；SMAppService 登录项需在 RunEvent::Ready 判断
+    let is_plist_autolaunch = autostart::is_autolaunch_arg();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -2844,8 +2844,8 @@ pub fn run() {
                     }
                 }
 
-                // 如果是开机自启启动，立即隐藏窗口，等待快捷键唤起
-                if is_autolaunch {
+                // 如果是旧版 LaunchAgent 开机自启启动，立即隐藏窗口，避免冷启动闪烁
+                if is_plist_autolaunch {
                     let _ = window.hide();
                 }
             }
@@ -2886,11 +2886,8 @@ pub fn run() {
                     });
                 });
 
-                // 冷启动：把主窗口直接摆到眼前，别让用户对着空桌面猜。
-                // 开机自启的情况才悄悄藏着，等快捷键唤起。
-                if !is_autolaunch {
-                    tray::reveal_on_launch(app.handle());
-                }
+                // 冷启动显隐交由下方 `RunEvent::Ready` 统一决定：
+                // 此时处于 `applicationDidFinishLaunching:` 内，能准确区分手动打开还是 macOS 登录项自启。
             }
 
             Ok(())
@@ -2995,7 +2992,28 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|_app_handle, _event| {});
+    app.run(|app_handle, event| {
+        match event {
+            tauri::RunEvent::Ready => {
+                // `applicationDidFinishLaunching:` 阶段：精确区分开机自启 vs 用户手动打开。
+                // 开机自启才悄悄隐藏；手动打开（包括首次启动）一律把主窗口摆到眼前并聚焦。
+                if autostart::is_autolaunch() {
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                } else {
+                    tray::reveal_on_launch(app_handle);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                // 应用已在后台运行（隐藏状态）时，用户再次从「应用程序」/ Spotlight / 启动台
+                // 打开 MaikNote，直接把主窗口唤到当前桌面最前面，避免“点了没反应”。
+                tray::reveal(app_handle);
+            }
+            _ => {}
+        }
+    });
 }
 
 #[cfg(test)]

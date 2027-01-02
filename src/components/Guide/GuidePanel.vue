@@ -144,25 +144,22 @@ onBeforeUnmount(() => {
 .guide-mask {
   position: fixed;
   inset: 0;
-  z-index: 630;
+  z-index: 20010;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
   background: rgba(0, 0, 0, 0.34);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   animation: guide-in 0.2s ease;
 }
 
-/* 首次启动：教程只负责「在旁边指」，不抢主界面 */
+/* 首次启动：同样保留柔和遮罩与模糊，避免背后侧栏与编辑区文字干扰阅读 */
 .guide-mask.is-first-run {
-  background: transparent;
-  backdrop-filter: none;
-  pointer-events: none;
-}
-
-.guide-mask.is-first-run .guide-panel {
-  pointer-events: auto;
+  background: rgba(0, 0, 0, 0.26);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 
 .guide-panel {
@@ -173,7 +170,7 @@ onBeforeUnmount(() => {
   height: 86vh;
   max-height: 760px;
   border-radius: 16px;
-  background: var(--color-popup-bg, var(--color-surface));
+  background: var(--color-background);
   border: 1px solid var(--color-border);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.3);
   overflow: hidden;
